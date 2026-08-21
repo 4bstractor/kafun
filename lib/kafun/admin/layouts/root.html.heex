@@ -125,6 +125,20 @@
       .login-submit { width: 100%; padding: 0.5rem; }
       .login-hint { margin: 1.25rem 0 0; color: #6e7681; font-size: 0.78rem;
                     line-height: 1.5; }
+      .copy-menu { position: relative; display: inline-block; }
+      .copy-menu-items { position: absolute; z-index: 10; top: calc(100% + 4px);
+                         left: 0; min-width: 9rem; padding: 0.25rem;
+                         background: #161b22; border: 1px solid #30363d;
+                         border-radius: 6px; }
+      .copy-menu-items button { display: block; width: 100%; text-align: left;
+                                padding: 0.3rem 0.6rem; background: transparent;
+                                border: none; color: #c9d1d9; cursor: pointer;
+                                font: inherit; border-radius: 4px; }
+      .copy-menu-items button:hover { background: #21262d; color: #58a6ff; }
+      .copy-link-row { display: flex; gap: 0.5rem; align-items: center;
+                       margin-top: 0.75rem; }
+      .copy-link-row input { font-size: 0.8rem; }
+      .copy-link-row .pill { white-space: nowrap; }
     </style>
     <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix.js"}></script>
     <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix_live_view.js"}></script>

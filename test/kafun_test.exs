@@ -1687,6 +1687,153 @@ defmodule KafunTest do
     end
   end
 
+  describe "Admin.Signing (presigned links for the browser)" do
+    alias Kafun.Admin.Signing
+    alias Kafun.Auth.SigV4
+
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-signing-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      previous = %{
+        auth: Application.get_env(:kafun, :auth_disabled?, false),
+        public: Application.get_env(:kafun, :public_s3_url)
+      }
+
+      Application.put_env(:kafun, :auth_disabled?, false)
+      Application.put_env(:kafun, :public_s3_url, "https://kafun.example.com")
+
+      Index.ensure_bucket("photos")
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :auth_disabled?, previous.auth)
+        Application.put_env(:kafun, :public_s3_url, previous.public)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    defp query(url), do: url |> URI.parse() |> Map.get(:query) |> Kernel.||("") |> URI.decode_query()
+
+    defp credential_key(url), do: query(url)["X-Amz-Credential"] |> String.split("/") |> hd()
+
+    test "with no usable key and a private bucket there is nothing to sign with" do
+      assert {:error, :no_signing_key} = Signing.object_url("photos", "a.png")
+    end
+
+    test "a public-read bucket needs no signature" do
+      :ok = Index.set_bucket_public_read("photos", true)
+
+      assert {:ok, url} = Signing.object_url("photos", "a.png")
+      assert url == "https://kafun.example.com/photos/a.png"
+    end
+
+    test "a key with a grant on the bucket is used to sign" do
+      :ok = Index.create_access_key("READER", "reader-secret", "")
+      :ok = Index.upsert_grant("READER", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "a.png")
+      assert credential_key(url) == "READER"
+      assert query(url)["X-Amz-Signature"] =~ ~r/^[0-9a-f]{64}$/
+    end
+
+    test "a key with no grant on the bucket is not borrowed" do
+      :ok = Index.create_access_key("ELSEWHERE", "s", "")
+      :ok = Index.upsert_grant("ELSEWHERE", "other-bucket", :admin)
+
+      assert {:error, :no_signing_key} = Signing.object_url("photos", "a.png")
+    end
+
+    test "empty-secret and revoked keys are never borrowed" do
+      :ok = Index.create_access_key("ENVKEY", "", "")
+      :ok = Index.upsert_grant("ENVKEY", "*", :admin)
+
+      :ok = Index.create_access_key("GONE", "gone-secret", "")
+      :ok = Index.upsert_grant("GONE", "*", :admin)
+      :ok = Index.revoke_access_key("GONE")
+
+      assert {:error, :no_signing_key} = Signing.object_url("photos", "a.png")
+    end
+
+    test "the signed-in identity's own key is preferred over a borrowed one" do
+      :ok = Index.create_access_key("AAA-OTHER", "other-secret", "")
+      :ok = Index.upsert_grant("AAA-OTHER", "*", :admin)
+
+      :ok = Index.create_access_key("MINE", "my-secret", "")
+      :ok = Index.upsert_grant("MINE", "photos", :read)
+
+      assert {:ok, url} =
+               Signing.object_url("photos", "a.png",
+                 identity: %{kind: :access_key, name: "MINE"}
+               )
+
+      assert credential_key(url) == "MINE"
+    end
+
+    test "a user identity has no key of its own, so a key is borrowed" do
+      :ok = Index.create_access_key("BORROWED", "s", "")
+      :ok = Index.upsert_grant("BORROWED", "photos", :read)
+
+      assert {:ok, url} =
+               Signing.object_url("photos", "a.png", identity: %{kind: :user, name: "colin"})
+
+      assert credential_key(url) == "BORROWED"
+    end
+
+    test "the expiry is carried into the URL" do
+      :ok = Index.create_access_key("K", "s", "")
+      :ok = Index.upsert_grant("K", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "a.png", expires_in: 3600)
+      assert query(url)["X-Amz-Expires"] == "3600"
+    end
+
+    test "a minted link verifies against the gate that will receive it" do
+      :ok = Index.create_access_key("ROUND", "round-secret", "")
+      :ok = Index.upsert_grant("ROUND", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "holiday/beach.png")
+
+      uri = URI.parse(url)
+      conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
+      conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+
+      assert {:ok, :verified, "ROUND"} =
+               SigV4.verify(conn, fn
+                 "ROUND" -> {:ok, "round-secret"}
+                 _ -> :not_found
+               end)
+    end
+
+    test "keys with slashes and spaces survive into a verifiable URL" do
+      :ok = Index.create_access_key("ROUND", "round-secret", "")
+      :ok = Index.upsert_grant("ROUND", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "a b/c+d/桜.png")
+
+      uri = URI.parse(url)
+      conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
+      conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+
+      assert {:ok, :verified, "ROUND"} =
+               SigV4.verify(conn, fn _ -> {:ok, "round-secret"} end)
+    end
+
+    test "with the S3 gate disabled the plain URL is enough" do
+      Application.put_env(:kafun, :auth_disabled?, true)
+
+      assert {:ok, "https://kafun.example.com/photos/a.png"} =
+               Signing.object_url("photos", "a.png")
+    end
+
+    test "preview_url falls back to the bare URL rather than failing" do
+      assert Signing.preview_url("photos", "a.png") ==
+               "https://kafun.example.com/photos/a.png"
+    end
+  end
+
   describe "Index access keys + grants" do
     setup do
       tmp = Path.join(System.tmp_dir!(), "kafun-acl-#{System.unique_integer([:positive])}")
