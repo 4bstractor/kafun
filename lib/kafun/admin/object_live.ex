@@ -8,6 +8,7 @@ defmodule Kafun.Admin.ObjectLive do
     router: Kafun.Admin.Router,
     statics: ~w(assets favicon.ico favicon.png)
 
+  alias Kafun.Admin.Signing
   alias Kafun.{Index, Storage}
 
   @impl true
@@ -25,6 +26,8 @@ defmodule Kafun.Admin.ObjectLive do
            form_content_type: meta.content_type || "",
            form_meta_text: meta_to_text(Map.get(meta, :meta, %{})),
            form_new_key: key,
+           share_link: nil,
+           share_menu_open: false,
            notice: nil
          )}
 
@@ -44,6 +47,45 @@ defmodule Kafun.Admin.ObjectLive do
      push_navigate(socket,
        to: ~p"/buckets/#{socket.assigns.bucket}?prefix=#{parent}"
      )}
+  end
+
+  def handle_event("toggle_share_menu", _params, socket) do
+    {:noreply, assign(socket, share_menu_open: not socket.assigns.share_menu_open)}
+  end
+
+  def handle_event("close_share_menu", _params, socket) do
+    {:noreply, assign(socket, share_menu_open: false)}
+  end
+
+  def handle_event("share_link", %{"expires" => expires}, socket) do
+    seconds = String.to_integer(expires)
+    identity = socket.assigns.current_identity
+
+    opts = [expires_in: seconds, identity: identity]
+
+    case Signing.object_url(socket.assigns.bucket, socket.assigns.key, opts) do
+      {:ok, url} ->
+        {:noreply,
+         assign(socket,
+           share_menu_open: false,
+           notice: nil,
+           share_link: %{
+             url: url,
+             label: expiry_label(seconds),
+             signed_by: signed_by(url)
+           }
+         )}
+
+      {:error, :no_signing_key} ->
+        {:noreply,
+         assign(socket,
+           share_menu_open: false,
+           share_link: nil,
+           notice:
+             {:error,
+              "No access key can sign a link for this bucket. Generate one on the Keys page and grant it read on #{socket.assigns.bucket}, or make the bucket public-read."}
+         )}
+    end
   end
 
   def handle_event("edit", %{"mode" => mode}, socket) do
@@ -168,38 +210,35 @@ defmodule Kafun.Admin.ObjectLive do
 
   defp image?(_, _), do: false
 
-  # Image previews work by emitting an `<img src=…>` that the *browser*
-  # has to fetch. The browser is some other machine, so we can't use
-  # `localhost`. `KAFUN_PUBLIC_S3_URL` (set in env) is the externally
-  # reachable URL of the S3 surface — typically the public NPM hostname.
-  # When unset we fall back to `KAFUN_HOST:KAFUN_PORT`, which works for
-  # local dev where the browser and the service share a host.
-  defp preview_url(bucket, key) do
-    base_url = s3_public_base()
-    base = "#{base_url}/#{bucket}/#{URI.encode(key)}"
+  # Image previews and the download link are fetched by the *browser*, which
+  # has no session on the S3 port — so both go out as presigned URLs. See
+  # `Kafun.Admin.Signing` for which key ends up signing them.
+  #
+  # The preview window is short on purpose: the URL is only needed for as
+  # long as this page is open, and it lands in browser history and any
+  # proxy log in between.
+  @preview_expires_in 900
 
-    case Application.fetch_env!(:kafun, :allowed_keys) do
-      %MapSet{} = keys ->
-        case MapSet.to_list(keys) do
-          [] ->
-            base
+  defp preview_url(bucket, key, identity) do
+    Signing.preview_url(bucket, key, expires_in: @preview_expires_in, identity: identity)
+  end
 
-          [access_key | _] ->
-            base <> "?X-Amz-Credential=#{access_key}/admin/us-east-1/s3/aws4_request"
-        end
+  defp expiry_label(seconds) do
+    case Enum.find(Signing.expiry_options(), fn {_, s} -> s == seconds end) do
+      {label, _} -> "in #{label}"
+      nil -> "in #{seconds}s"
     end
   end
 
-  defp s3_public_base do
-    case Application.get_env(:kafun, :public_s3_url) do
-      url when is_binary(url) and url != "" ->
-        String.trim_trailing(url, "/")
-
-      _ ->
-        host = Application.get_env(:kafun, :host, "0.0.0.0")
-        host = if host == "0.0.0.0", do: "localhost", else: host
-        port = Application.get_env(:kafun, :port, 8333)
-        "http://#{host}:#{port}"
+  # Which key ended up signing, pulled back out of the URL so the page can
+  # name it — the operator needs to know what to rotate to kill the link.
+  defp signed_by(url) do
+    with %URI{query: q} when is_binary(q) <- URI.parse(url),
+         %{"X-Amz-Credential" => credential} <- URI.decode_query(q),
+         [id | _] <- String.split(credential, "/") do
+      id
+    else
+      _ -> "the bucket's public-read setting"
     end
   end
 
@@ -256,7 +295,7 @@ defmodule Kafun.Admin.ObjectLive do
 
     <%= if image?(@meta, @key) do %>
       <div class="preview" style="margin-bottom: 1.25rem;">
-        <img src={preview_url(@bucket, @key)} alt={@key} />
+        <img src={preview_url(@bucket, @key, @current_identity)} alt={@key} />
       </div>
     <% end %>
 
@@ -281,7 +320,18 @@ defmodule Kafun.Admin.ObjectLive do
 
     <h2>Actions</h2>
     <div class="row">
-      <a class="btn" href={preview_url(@bucket, @key)} target="_blank" rel="noopener">Open / download</a>
+      <a class="btn" href={preview_url(@bucket, @key, @current_identity)} target="_blank" rel="noopener">
+        Open / download
+      </a>
+      <div class="copy-menu">
+        <button class="btn" phx-click="toggle_share_menu">Share link ▾</button>
+        <div :if={@share_menu_open} class="copy-menu-items" phx-click-away="close_share_menu">
+          <button :for={{label, seconds} <- Signing.expiry_options()}
+                  phx-click="share_link" phx-value-expires={seconds}>
+            {label}
+          </button>
+        </div>
+      </div>
       <button class="btn" phx-click="edit" phx-value-mode="meta">Edit metadata</button>
       <button class="btn" phx-click="edit" phx-value-mode="rename">Rename / move</button>
       <button class="btn btn-danger" phx-click="delete"
@@ -289,6 +339,16 @@ defmodule Kafun.Admin.ObjectLive do
         Delete object
       </button>
     </div>
+
+    <div :if={@share_link} class="copy-link-row">
+      <input type="text" readonly value={@share_link.url} id="share-link-input"
+             onclick="this.select()" />
+      <span class="pill">expires {@share_link.label}</span>
+    </div>
+    <p :if={@share_link} style="color: #8b949e; font-size: 0.8rem; margin-top: 0.4rem;">
+      Anyone with this link can download the object until it expires. It
+      cannot be revoked short of rotating <code>{@share_link.signed_by}</code>.
+    </p>
 
     <%= case @edit_mode do %>
       <% "meta" -> %>

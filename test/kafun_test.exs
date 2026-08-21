@@ -183,16 +183,173 @@ defmodule KafunTest do
                SigV4.verify(streamed, lookup(%{"K" => "S"}))
     end
 
-    test "verify accepts a request with querystring credentials as :unverified" do
-      # Mirrors the admin UI's image-preview trick.
+    test "a bare X-Amz-Credential still authenticates an empty-secret key" do
+      # The pre-presign admin-UI preview form. There is no secret on file to
+      # check a signature against, so this stays the same bypass the header
+      # form grants those keys.
+      conn =
+        Plug.Test.conn(
+          :get,
+          "/wallpapers/foo.png?X-Amz-Credential=ENV-KEY/admin/us-east-1/s3/aws4_request"
+        )
+
+      assert {:ok, :unverified, "ENV-KEY"} = SigV4.verify(conn, lookup(%{"ENV-KEY" => :empty}))
+    end
+
+    test "a bare X-Amz-Credential is rejected for a key that has a secret" do
+      # This is the tightening: naming a real key in the querystring used to
+      # be enough to read its buckets. Now it must carry a signature.
       conn =
         Plug.Test.conn(
           :get,
           "/wallpapers/foo.png?X-Amz-Credential=AKID0/admin/us-east-1/s3/aws4_request"
         )
 
-      assert {:ok, :unverified, "AKID0"} =
+      assert {:error, :invalid_signature} =
                SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+  end
+
+  describe "Auth.SigV4 (presigned URLs)" do
+    alias Kafun.Auth.SigV4
+
+    # Turn a presigned URL back into the conn the server would see for it.
+    defp presigned_conn(method, url) do
+      uri = URI.parse(url)
+      target = uri.path <> if(uri.query in [nil, ""], do: "", else: "?" <> uri.query)
+      conn = Plug.Test.conn(method, target)
+      %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+    end
+
+    defp presign_url(opts) do
+      SigV4.presign(
+        Keyword.get(opts, :method, :get),
+        Keyword.get(opts, :url, "http://www.example.com/wallpapers/foo.png"),
+        Keyword.merge(
+          [access_key: "AKID0", secret_key: "supersecret", expires_in: 900],
+          Keyword.take(opts, [:access_key, :secret_key, :now, :expires_in, :region, :service])
+        )
+      )
+    end
+
+    test "presign emits every parameter S3 clients expect" do
+      qs =
+        presign_url(now: @fixed_now) |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+
+      assert qs["X-Amz-Algorithm"] == "AWS4-HMAC-SHA256"
+      assert qs["X-Amz-Credential"] == "AKID0/20260505/us-east-1/s3/aws4_request"
+      assert qs["X-Amz-Date"] == "20260505T120000Z"
+      assert qs["X-Amz-Expires"] == "900"
+      assert qs["X-Amz-SignedHeaders"] == "host"
+      assert String.match?(qs["X-Amz-Signature"], ~r/^[0-9a-f]{64}$/)
+    end
+
+    test "a freshly-presigned GET verifies" do
+      conn = presigned_conn(:get, presign_url([]))
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "a presigned PUT verifies — the method is part of what is signed" do
+      url = presign_url(method: :put)
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(presigned_conn(:put, url), lookup(%{"AKID0" => "supersecret"}))
+
+      # The same URL replayed as a GET must not verify: a URL minted for an
+      # upload cannot be turned into a read of the same object.
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "the wrong secret does not verify" do
+      conn = presigned_conn(:get, presign_url([]))
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "different-secret"}))
+    end
+
+    test "tampering with the key path invalidates the signature" do
+      url = presign_url([])
+      tampered = String.replace(url, "/wallpapers/foo.png", "/wallpapers/secret.png")
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, tampered), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "extending X-Amz-Expires in the URL invalidates the signature" do
+      url = presign_url([])
+      tampered = String.replace(url, "X-Amz-Expires=900", "X-Amz-Expires=604800")
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, tampered), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "an expired URL is rejected even though its signature is good" do
+      stale = DateTime.add(DateTime.utc_now(), -3600, :second)
+      conn = presigned_conn(:get, presign_url(now: stale, expires_in: 900))
+
+      assert {:error, :expired_signature} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "a URL still inside its window is accepted" do
+      recent = DateTime.add(DateTime.utc_now(), -60, :second)
+      conn = presigned_conn(:get, presign_url(now: recent, expires_in: 900))
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "a URL dated far in the future is rejected — skew allowance is bounded" do
+      ahead = DateTime.add(DateTime.utc_now(), 3600, :second)
+      conn = presigned_conn(:get, presign_url(now: ahead, expires_in: 900))
+
+      assert {:error, :expired_signature} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "expires_in is capped at the S3 maximum of 7 days" do
+      qs =
+        presign_url(expires_in: 30 * 86_400)
+        |> URI.parse()
+        |> Map.fetch!(:query)
+        |> URI.decode_query()
+
+      assert qs["X-Amz-Expires"] == "604800"
+    end
+
+    test "query params already on the URL are signed and survive" do
+      url =
+        presign_url(url: "http://www.example.com/wallpapers/foo.png?response-content-type=image%2Fpng")
+
+      qs = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      assert qs["response-content-type"] == "image/png"
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
+
+      # Dropping the extra param breaks the signature — it was part of it.
+      stripped = String.replace(url, "&response-content-type=image%2Fpng", "")
+      refute stripped == url
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, stripped), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "keys with characters that need encoding round-trip" do
+      url = presign_url(url: "http://www.example.com/wallpapers/a%20b/%E6%A1%9C.png")
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "an unknown or revoked key is reported as such, not as a bad signature" do
+      conn = presigned_conn(:get, presign_url([]))
+
+      assert {:error, :unknown_key} = SigV4.verify(conn, lookup(%{}))
+      assert {:error, :revoked_key} = SigV4.verify(conn, lookup(%{"AKID0" => :revoked}))
     end
   end
 
@@ -603,6 +760,144 @@ defmodule KafunTest do
     end
   end
 
+  describe "Router presigned URL gate" do
+    alias Kafun.Auth.SigV4
+    alias Kafun.Index
+
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-presign-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      Application.put_env(:kafun, :root, tmp)
+
+      previous = Application.get_env(:kafun, :auth_disabled?, false)
+      Application.put_env(:kafun, :auth_disabled?, false)
+
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      Index.ensure_bucket("photos")
+      Index.ensure_bucket("locked")
+      Index.create_access_key("PSKEY", "ps-secret", "presign test")
+      Index.upsert_grant("PSKEY", "photos", :write)
+
+      Index.create_access_key("READER", "reader-secret", "read-only")
+      Index.upsert_grant("READER", "photos", :read)
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :auth_disabled?, previous)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    # Drive a presigned URL through the router the way a browser would:
+    # no Authorization header, everything in the querystring.
+    defp presigned_router_call(method, url, body \\ "") do
+      uri = URI.parse(url)
+      target = uri.path <> if(uri.query in [nil, ""], do: "", else: "?" <> uri.query)
+      conn = Plug.Test.conn(method, target, body)
+      conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+      Kafun.Router.call(conn, Kafun.Router.init([]))
+    end
+
+    defp url_for(bucket, key), do: "http://www.example.com/#{bucket}/#{key}"
+
+    test "a presigned PUT uploads without any credential in the request" do
+      url =
+        SigV4.presign(:put, url_for("photos", "generated.png"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret",
+          expires_in: 900
+        )
+
+      conn = presigned_router_call(:put, url)
+      assert conn.status == 200
+
+      # And the object is really there.
+      assert {:ok, %{size: 0}} = Index.get("photos", "generated.png")
+    end
+
+    test "a presigned GET reads back without a credential" do
+      # Put it there through a presigned PUT, so the whole round trip runs
+      # without a credential ever reaching the request headers.
+      put_url =
+        SigV4.presign(:put, url_for("photos", "readme.txt"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret"
+        )
+
+      assert presigned_router_call(:put, put_url, "presigned body").status == 200
+
+      url =
+        SigV4.presign(:get, url_for("photos", "readme.txt"),
+          access_key: "READER",
+          secret_key: "reader-secret",
+          expires_in: 900
+        )
+
+      conn = presigned_router_call(:get, url)
+      assert conn.status == 200
+      assert conn.resp_body == "presigned body"
+    end
+
+    test "the grant is still enforced — a read-only key cannot presign an upload" do
+      url =
+        SigV4.presign(:put, url_for("photos", "nope.png"),
+          access_key: "READER",
+          secret_key: "reader-secret"
+        )
+
+      conn = presigned_router_call(:put, url)
+      assert conn.status == 403
+      assert conn.resp_body =~ "AccessDenied"
+    end
+
+    test "a valid signature on a bucket the key has no grant for is refused" do
+      url =
+        SigV4.presign(:get, url_for("locked", "x.png"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret"
+        )
+
+      conn = presigned_router_call(:get, url)
+      assert conn.status == 403
+      assert conn.resp_body =~ "AccessDenied"
+    end
+
+    test "an expired URL is refused with a distinguishable message" do
+      url =
+        SigV4.presign(:get, url_for("photos", "readme.txt"),
+          access_key: "READER",
+          secret_key: "reader-secret",
+          expires_in: 60,
+          now: DateTime.add(DateTime.utc_now(), -3600, :second)
+        )
+
+      conn = presigned_router_call(:get, url)
+      assert conn.status == 403
+      assert conn.resp_body =~ "expired"
+    end
+
+    test "a tampered signature is refused" do
+      url =
+        SigV4.presign(:get, url_for("photos", "readme.txt"),
+          access_key: "READER",
+          secret_key: "reader-secret"
+        )
+
+      # Swap the signature wholesale rather than flipping a character: a
+      # "flip the first char to f" mutation is a no-op whenever the signature
+      # already starts with f, and this test would then assert nothing.
+      sig = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      tampered = String.replace(url, sig["X-Amz-Signature"], String.duplicate("a", 64))
+      refute tampered == url
+
+      conn = presigned_router_call(:get, tampered)
+      assert conn.status == 403
+      assert conn.resp_body =~ "SignatureDoesNotMatch"
+    end
+  end
+
   describe "Migrate end-to-end via two Bandit instances over loopback" do
     setup do
       tmp = Path.join(System.tmp_dir!(), "kafun-mig-#{System.unique_integer([:positive])}")
@@ -1008,16 +1303,70 @@ defmodule KafunTest do
     end
   end
 
-  describe "Admin.Auth (admin UI gate)" do
-    alias Kafun.Admin.Auth, as: AdminAuth
+  describe "Admin.Accounts (password hashing)" do
+    alias Kafun.Admin.Accounts
+
+    test "a hash verifies against its own password and nothing else" do
+      hash = Accounts.hash_password("correct horse battery staple")
+
+      assert Accounts.verify_password("correct horse battery staple", hash)
+      refute Accounts.verify_password("Correct horse battery staple", hash)
+      refute Accounts.verify_password("", hash)
+    end
+
+    test "the same password hashes differently every time — the salt is random" do
+      a = Accounts.hash_password("same-password")
+      b = Accounts.hash_password("same-password")
+
+      refute a == b
+      assert Accounts.verify_password("same-password", a)
+      assert Accounts.verify_password("same-password", b)
+    end
+
+    test "the stored form is self-describing" do
+      assert ["pbkdf2-sha512", iters, salt, hash] =
+               String.split(Accounts.hash_password("whatever"), "$")
+
+      assert {n, ""} = Integer.parse(iters)
+      assert n >= 210_000, "iteration count should not drop below the OWASP floor"
+      assert {:ok, salt} = Base.decode64(salt)
+      assert byte_size(salt) == 16
+      assert {:ok, hash} = Base.decode64(hash)
+      assert byte_size(hash) == 64
+    end
+
+    test "a hash written at a different iteration count still verifies" do
+      # Raising @iterations must not invalidate existing passwords: the count
+      # travels with the hash and is what verification uses.
+      salt = :crypto.strong_rand_bytes(16)
+      derived = :crypto.pbkdf2_hmac(:sha512, "legacy-pw", salt, 1000, 64)
+
+      stored =
+        Enum.join(["pbkdf2-sha512", 1000, Base.encode64(salt), Base.encode64(derived)], "$")
+
+      assert Accounts.verify_password("legacy-pw", stored)
+      refute Accounts.verify_password("other-pw", stored)
+    end
+
+    test "a corrupt hash fails closed instead of raising" do
+      for bad <- ["", "garbage", "pbkdf2-sha512$", "pbkdf2-sha512$0$aaaa$bbbb",
+                  "pbkdf2-sha512$abc$aaaa$bbbb", "pbkdf2-sha512$1000$!!!$bbbb",
+                  "bcrypt$1000$aa$bb"] do
+        refute Accounts.verify_password("anything", bad), "expected #{inspect(bad)} to fail"
+      end
+    end
+  end
+
+  describe "Admin.Accounts (users and authentication)" do
+    alias Kafun.Admin.Accounts
 
     setup do
-      tmp = Path.join(System.tmp_dir!(), "kafun-adminauth-#{System.unique_integer([:positive])}")
+      tmp = Path.join(System.tmp_dir!(), "kafun-accounts-#{System.unique_integer([:positive])}")
       File.mkdir_p!(tmp)
-      db = Path.join(tmp, "index.db")
-      start_supervised!({Index, db_path: db})
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
 
       previous = Application.get_env(:kafun, :admin_password)
+      Application.put_env(:kafun, :admin_password, nil)
 
       on_exit(fn ->
         Application.put_env(:kafun, :admin_password, previous)
@@ -1027,77 +1376,299 @@ defmodule KafunTest do
       :ok
     end
 
-    defp admin_conn(creds \\ nil) do
-      conn = Plug.Test.conn(:get, "/")
+    test "a created user authenticates and a wrong password does not" do
+      assert :ok = Accounts.put_user("colin", "a-good-password")
 
-      conn =
-        case creds do
-          nil -> conn
-          {u, p} -> Plug.Conn.put_req_header(conn, "authorization", "Basic " <> Base.encode64("#{u}:#{p}"))
-        end
+      assert {:ok, %{kind: :user, name: "colin"}} =
+               Accounts.authenticate("colin", "a-good-password")
 
-      AdminAuth.call(conn, [])
+      assert :error = Accounts.authenticate("colin", "a-bad-password")
+      assert :error = Accounts.authenticate("nobody", "a-good-password")
+      assert :error = Accounts.authenticate("colin", "")
     end
 
-    test "open when neither env password nor admin_ui keys are configured" do
-      Application.put_env(:kafun, :admin_password, nil)
-      refute admin_conn().halted
+    test "the plaintext password is never stored" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+      assert {:ok, %{password_hash: hash}} = Index.get_admin_user("colin")
+
+      refute hash =~ "a-good-password"
+      assert String.starts_with?(hash, "pbkdf2-sha512$")
     end
 
-    test "legacy env credential still works; wrong password is rejected" do
-      Application.put_env(:kafun, :admin_password, "hunter2")
+    test "usernames and passwords are validated before storage" do
+      assert {:error, {:password_too_short, 8}} = Accounts.put_user("colin", "short")
+      assert {:error, :invalid_username} = Accounts.put_user("has space", "a-good-password")
+      assert {:error, :invalid_username} = Accounts.put_user("", "a-good-password")
+      assert {:error, :password_too_long} = Accounts.put_user("colin", String.duplicate("x", 1025))
 
-      assert admin_conn().status == 401
-      assert admin_conn({"admin", "wrong"}).status == 401
-      refute admin_conn({"admin", "hunter2"}).halted
+      assert [] == Accounts.list_users()
     end
 
-    test "an admin_ui-flagged key authenticates with id:secret" do
-      Application.put_env(:kafun, :admin_password, nil)
+    test "putting an existing user replaces the password" do
+      :ok = Accounts.put_user("colin", "first-password")
+      :ok = Accounts.put_user("colin", "second-password")
+
+      assert length(Accounts.list_users()) == 1
+      assert :error = Accounts.authenticate("colin", "first-password")
+      assert {:ok, _} = Accounts.authenticate("colin", "second-password")
+    end
+
+    test "the last user cannot be deleted" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+      assert :last_user = Accounts.delete_user("colin")
+
+      :ok = Accounts.put_user("second", "another-password")
+      assert :ok = Accounts.delete_user("colin")
+      assert :error = Accounts.authenticate("colin", "a-good-password")
+
+      assert :last_user = Accounts.delete_user("second")
+      assert :not_found = Accounts.delete_user("ghost")
+    end
+
+    test "an admin_ui-flagged access key authenticates at the same form" do
       :ok = Index.create_access_key("ADMKEY", "adm-secret", "")
       :ok = Index.set_access_key_admin_ui("ADMKEY", true)
 
-      # Flagging the key locked the UI…
-      assert admin_conn().status == 401
-      # …and the key's own credential opens it.
-      refute admin_conn({"ADMKEY", "adm-secret"}).halted
-      assert admin_conn({"ADMKEY", "wrong"}).status == 401
+      assert {:ok, %{kind: :access_key, name: "ADMKEY"}} =
+               Accounts.authenticate("ADMKEY", "adm-secret")
+
+      assert :error = Accounts.authenticate("ADMKEY", "wrong")
     end
 
-    test "keys without the flag, revoked keys, and empty passwords are rejected" do
-      Application.put_env(:kafun, :admin_password, nil)
-      :ok = Index.create_access_key("LOCK", "lock-secret", "")
-      :ok = Index.set_access_key_admin_ui("LOCK", true)
-
+    test "unflagged, revoked and empty-secret keys are not accepted" do
       :ok = Index.create_access_key("NOFLAG", "no-flag-secret", "")
-      assert admin_conn({"NOFLAG", "no-flag-secret"}).status == 401
+      assert :error = Accounts.authenticate("NOFLAG", "no-flag-secret")
 
       :ok = Index.create_access_key("GONE", "gone-secret", "")
       :ok = Index.set_access_key_admin_ui("GONE", true)
       :ok = Index.revoke_access_key("GONE")
-      assert admin_conn({"GONE", "gone-secret"}).status == 401
+      assert :error = Accounts.authenticate("GONE", "gone-secret")
 
-      assert admin_conn({"LOCK", ""}).status == 401
-    end
-
-    test "empty-secret keys never count: the UI stays open even if flagged directly" do
-      Application.put_env(:kafun, :admin_password, nil)
       :ok = Index.create_access_key("ENVKEY", "", "env-bootstrap")
       :ok = Index.set_access_key_admin_ui("ENVKEY", true)
-
+      assert :error = Accounts.authenticate("ENVKEY", "")
       refute Index.admin_ui_keys?()
-      refute admin_conn().halted
     end
 
     test "key auth works with the vault enabled (encrypted secret at rest)" do
-      Application.put_env(:kafun, :admin_password, nil)
       Application.put_env(:kafun, :master_key, "adm-master")
       on_exit(fn -> Application.delete_env(:kafun, :master_key) end)
 
       :ok = Index.create_access_key("VADM", "vault-adm-secret", "")
       :ok = Index.set_access_key_admin_ui("VADM", true)
 
-      refute admin_conn({"VADM", "vault-adm-secret"}).halted
+      assert {:ok, %{kind: :access_key}} = Accounts.authenticate("VADM", "vault-adm-secret")
+    end
+
+    test "the env credential pair authenticates" do
+      Application.put_env(:kafun, :admin_password, "hunter2")
+
+      assert {:ok, %{kind: :env, name: "admin"}} = Accounts.authenticate("admin", "hunter2")
+      assert :error = Accounts.authenticate("admin", "wrong")
+      assert :error = Accounts.authenticate("someone", "hunter2")
+    end
+
+    test "a user shadows an access key with the same name" do
+      :ok = Index.create_access_key("shared", "key-secret", "")
+      :ok = Index.set_access_key_admin_ui("shared", true)
+      :ok = Accounts.put_user("shared", "user-password")
+
+      assert {:ok, %{kind: :user}} = Accounts.authenticate("shared", "user-password")
+      # The key's own secret still works — both are valid credentials for it.
+      assert {:ok, %{kind: :access_key}} = Accounts.authenticate("shared", "key-secret")
+    end
+
+    test "auth_configured? tracks each of the three sources independently" do
+      refute Accounts.auth_configured?()
+
+      # An admin_ui key on its own closes the UI…
+      :ok = Index.create_access_key("K", "s", "")
+      :ok = Index.set_access_key_admin_ui("K", true)
+      assert Accounts.auth_configured?()
+      :ok = Index.set_access_key_admin_ui("K", false)
+      refute Accounts.auth_configured?()
+
+      # …so does the env pair on its own…
+      Application.put_env(:kafun, :admin_password, "hunter2")
+      assert Accounts.auth_configured?()
+      Application.put_env(:kafun, :admin_password, nil)
+      refute Accounts.auth_configured?()
+
+      # …and so does a user. Users are one-way: the last one can't be
+      # deleted, so this is the end of the sequence.
+      :ok = Accounts.put_user("colin", "a-good-password")
+      assert Accounts.auth_configured?()
+    end
+  end
+
+  describe "Admin.Auth (session gate)" do
+    alias Kafun.Admin.Accounts
+    alias Kafun.Admin.Auth, as: AdminAuth
+
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-adminauth-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      previous = Application.get_env(:kafun, :admin_password)
+      Application.put_env(:kafun, :admin_password, nil)
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :admin_password, previous)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    defp gate(conn), do: AdminAuth.call(conn, [])
+
+    defp fresh_conn(path \\ "/") do
+      :get |> Plug.Test.conn(path) |> Plug.Test.init_test_session(%{})
+    end
+
+    defp signed_in_conn(identity, opts \\ []) do
+      fresh_conn()
+      |> AdminAuth.sign_in(identity, opts)
+      |> then(fn conn -> Plug.Test.init_test_session(fresh_conn(), conn.private.plug_session) end)
+    end
+
+    test "with nothing configured the UI is open and nobody is signed in" do
+      conn = gate(fresh_conn())
+
+      refute conn.halted
+      assert conn.assigns.current_identity == nil
+    end
+
+    test "with a user configured an anonymous request is redirected to /login" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = gate(fresh_conn())
+
+      assert conn.halted
+      assert conn.status == 302
+      assert Plug.Conn.get_resp_header(conn, "location") == ["/login"]
+    end
+
+    test "the requested page is preserved as return_to" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = gate(fresh_conn("/buckets/photos?prefix=2026%2F"))
+
+      assert [location] = Plug.Conn.get_resp_header(conn, "location")
+      assert %{"return_to" => "/buckets/photos?prefix=2026%2F"} =
+               location |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+    end
+
+    test "a signed-in session passes and carries the identity" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = gate(signed_in_conn(%{kind: :user, name: "colin"}))
+
+      refute conn.halted
+      assert conn.assigns.current_identity == %{kind: :user, name: "colin"}
+    end
+
+    test "signing out drops the session" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = signed_in_conn(%{kind: :user, name: "colin"})
+      refute gate(conn).halted
+
+      after_signout =
+        conn
+        |> AdminAuth.sign_out()
+        |> then(fn c -> Plug.Test.init_test_session(fresh_conn(), c.private.plug_session) end)
+
+      assert gate(after_signout).halted
+    end
+
+    test "an expired session is refused even though the cookie is intact" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      # A session whose sealed deadline has passed. This is the server-side
+      # expiry, independent of how long the cookie itself stays signed.
+      expired =
+        Plug.Test.init_test_session(fresh_conn(), %{
+          admin_session: %{
+            identity: %{kind: :user, name: "colin"},
+            expires_at: System.system_time(:second) - 1
+          }
+        })
+
+      assert gate(expired).halted
+    end
+
+    test "a session with no expiry, or a junk payload, is refused" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      for payload <- [
+            %{identity: %{kind: :user, name: "colin"}},
+            %{expires_at: System.system_time(:second) + 60},
+            "not-a-map",
+            nil
+          ] do
+        conn = Plug.Test.init_test_session(fresh_conn(), %{admin_session: payload})
+        assert gate(conn).halted, "expected #{inspect(payload)} to be refused"
+      end
+    end
+
+    test "remember_me picks the longer of the two windows" do
+      short = fresh_conn() |> AdminAuth.sign_in(%{kind: :user, name: "c"}, remember_me: false)
+      long = fresh_conn() |> AdminAuth.sign_in(%{kind: :user, name: "c"}, remember_me: true)
+
+      short_at = short.private.plug_session["admin_session"].expires_at
+      long_at = long.private.plug_session["admin_session"].expires_at
+
+      assert long_at > short_at
+      # Unchecked is a working day; checked is the configured window (30d).
+      assert_in_delta short_at - System.system_time(:second), 12 * 3600, 5
+      assert_in_delta long_at - System.system_time(:second), 30 * 86_400, 5
+    end
+
+    test "on_mount gates the socket independently of the plug" do
+      # The websocket is a second connection. If it trusted the page render
+      # having passed the plug, a crafted socket connect would be a way in.
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      socket = %Phoenix.LiveView.Socket{}
+
+      assert {:halt, _} = AdminAuth.on_mount(:default, %{}, %{}, socket)
+
+      assert {:halt, _} =
+               AdminAuth.on_mount(
+                 :default,
+                 %{},
+                 %{
+                   "admin_session" => %{
+                     identity: %{kind: :user, name: "colin"},
+                     expires_at: System.system_time(:second) - 1
+                   }
+                 },
+                 socket
+               )
+
+      assert {:cont, mounted} =
+               AdminAuth.on_mount(
+                 :default,
+                 %{},
+                 %{
+                   "admin_session" => %{
+                     identity: %{kind: :user, name: "colin"},
+                     expires_at: System.system_time(:second) + 60
+                   }
+                 },
+                 socket
+               )
+
+      assert mounted.assigns.current_identity == %{kind: :user, name: "colin"}
+    end
+
+    test "on_mount lets anyone in while nothing is configured" do
+      assert {:cont, mounted} =
+               AdminAuth.on_mount(:default, %{}, %{}, %Phoenix.LiveView.Socket{})
+
+      assert mounted.assigns.current_identity == nil
     end
 
     test "Index round-trips the admin_ui flag" do
@@ -1113,6 +1684,153 @@ defmodule KafunTest do
       refute Index.admin_ui_keys?()
 
       assert :not_found = Index.set_access_key_admin_ui("ghost", true)
+    end
+  end
+
+  describe "Admin.Signing (presigned links for the browser)" do
+    alias Kafun.Admin.Signing
+    alias Kafun.Auth.SigV4
+
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-signing-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      previous = %{
+        auth: Application.get_env(:kafun, :auth_disabled?, false),
+        public: Application.get_env(:kafun, :public_s3_url)
+      }
+
+      Application.put_env(:kafun, :auth_disabled?, false)
+      Application.put_env(:kafun, :public_s3_url, "https://kafun.example.com")
+
+      Index.ensure_bucket("photos")
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :auth_disabled?, previous.auth)
+        Application.put_env(:kafun, :public_s3_url, previous.public)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    defp query(url), do: url |> URI.parse() |> Map.get(:query) |> Kernel.||("") |> URI.decode_query()
+
+    defp credential_key(url), do: query(url)["X-Amz-Credential"] |> String.split("/") |> hd()
+
+    test "with no usable key and a private bucket there is nothing to sign with" do
+      assert {:error, :no_signing_key} = Signing.object_url("photos", "a.png")
+    end
+
+    test "a public-read bucket needs no signature" do
+      :ok = Index.set_bucket_public_read("photos", true)
+
+      assert {:ok, url} = Signing.object_url("photos", "a.png")
+      assert url == "https://kafun.example.com/photos/a.png"
+    end
+
+    test "a key with a grant on the bucket is used to sign" do
+      :ok = Index.create_access_key("READER", "reader-secret", "")
+      :ok = Index.upsert_grant("READER", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "a.png")
+      assert credential_key(url) == "READER"
+      assert query(url)["X-Amz-Signature"] =~ ~r/^[0-9a-f]{64}$/
+    end
+
+    test "a key with no grant on the bucket is not borrowed" do
+      :ok = Index.create_access_key("ELSEWHERE", "s", "")
+      :ok = Index.upsert_grant("ELSEWHERE", "other-bucket", :admin)
+
+      assert {:error, :no_signing_key} = Signing.object_url("photos", "a.png")
+    end
+
+    test "empty-secret and revoked keys are never borrowed" do
+      :ok = Index.create_access_key("ENVKEY", "", "")
+      :ok = Index.upsert_grant("ENVKEY", "*", :admin)
+
+      :ok = Index.create_access_key("GONE", "gone-secret", "")
+      :ok = Index.upsert_grant("GONE", "*", :admin)
+      :ok = Index.revoke_access_key("GONE")
+
+      assert {:error, :no_signing_key} = Signing.object_url("photos", "a.png")
+    end
+
+    test "the signed-in identity's own key is preferred over a borrowed one" do
+      :ok = Index.create_access_key("AAA-OTHER", "other-secret", "")
+      :ok = Index.upsert_grant("AAA-OTHER", "*", :admin)
+
+      :ok = Index.create_access_key("MINE", "my-secret", "")
+      :ok = Index.upsert_grant("MINE", "photos", :read)
+
+      assert {:ok, url} =
+               Signing.object_url("photos", "a.png",
+                 identity: %{kind: :access_key, name: "MINE"}
+               )
+
+      assert credential_key(url) == "MINE"
+    end
+
+    test "a user identity has no key of its own, so a key is borrowed" do
+      :ok = Index.create_access_key("BORROWED", "s", "")
+      :ok = Index.upsert_grant("BORROWED", "photos", :read)
+
+      assert {:ok, url} =
+               Signing.object_url("photos", "a.png", identity: %{kind: :user, name: "colin"})
+
+      assert credential_key(url) == "BORROWED"
+    end
+
+    test "the expiry is carried into the URL" do
+      :ok = Index.create_access_key("K", "s", "")
+      :ok = Index.upsert_grant("K", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "a.png", expires_in: 3600)
+      assert query(url)["X-Amz-Expires"] == "3600"
+    end
+
+    test "a minted link verifies against the gate that will receive it" do
+      :ok = Index.create_access_key("ROUND", "round-secret", "")
+      :ok = Index.upsert_grant("ROUND", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "holiday/beach.png")
+
+      uri = URI.parse(url)
+      conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
+      conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+
+      assert {:ok, :verified, "ROUND"} =
+               SigV4.verify(conn, fn
+                 "ROUND" -> {:ok, "round-secret"}
+                 _ -> :not_found
+               end)
+    end
+
+    test "keys with slashes and spaces survive into a verifiable URL" do
+      :ok = Index.create_access_key("ROUND", "round-secret", "")
+      :ok = Index.upsert_grant("ROUND", "photos", :read)
+
+      assert {:ok, url} = Signing.object_url("photos", "a b/c+d/桜.png")
+
+      uri = URI.parse(url)
+      conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
+      conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+
+      assert {:ok, :verified, "ROUND"} =
+               SigV4.verify(conn, fn _ -> {:ok, "round-secret"} end)
+    end
+
+    test "with the S3 gate disabled the plain URL is enough" do
+      Application.put_env(:kafun, :auth_disabled?, true)
+
+      assert {:ok, "https://kafun.example.com/photos/a.png"} =
+               Signing.object_url("photos", "a.png")
+    end
+
+    test "preview_url falls back to the bare URL rather than failing" do
+      assert Signing.preview_url("photos", "a.png") ==
+               "https://kafun.example.com/photos/a.png"
     end
   end
 

@@ -57,7 +57,62 @@ KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2)
 AUTH="AWS4-HMAC-SHA256 Credential=$KEY/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
 curl -sS http://localhost:8333/healthz
 curl -sS -I -H "Authorization: $AUTH" http://localhost:8333/wallpapers   # 200 if bootstrap worked
-curl -sS http://localhost:8334/buckets > /dev/null && echo "admin ok"
+curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:8334/buckets
+#   200 = admin UI is OPEN (no credential configured yet — see §1b)
+#   302 = admin UI requires a login, as it should
+```
+
+## 1b. Admin UI login
+
+The admin UI is **open to anyone who can reach port 8334 until you
+configure a credential**. Do that before exposing it.
+
+The credential is an account in the `admin_users` table — a username and
+a PBKDF2-hashed password — and you sign in once at `/login` and stay
+signed in for `KAFUN_ADMIN_SESSION_DAYS` (default 30). Three ways to get
+the first account in:
+
+```sh
+# a) Bootstrap from the env file, before the first start. Ignored on
+#    every later boot once an account exists, so it will not clobber a
+#    password you change in the UI later.
+#    (It is a plaintext password in a file — remove it once you are in.)
+echo 'KAFUN_ADMIN_BOOTSTRAP_USER=colin'        >> /srv/kafun/kafun.env
+echo 'KAFUN_ADMIN_BOOTSTRAP_PASSWORD=…'        >> /srv/kafun/kafun.env
+docker compose up -d
+
+# b) Against a running container, no restart, nothing written to disk:
+docker exec -it kafun /app/bin/kafun rpc \
+  'Kafun.Admin.Accounts.put_user("colin", "the-password")'
+
+# c) From a dev checkout, prompted rather than passed on the command line:
+mix kafun.admin_user create colin
+```
+
+Then visit `/users` in the UI to add or remove accounts. The **last
+account cannot be deleted** — that is the lockout guard.
+
+Two older credentials are still accepted at the same form, so an
+existing deployment stays reachable across this upgrade:
+
+- an access key flagged "Admin UI" on `/keys` — key id as the username,
+  its secret as the password;
+- `KAFUN_ADMIN_USER` / `KAFUN_ADMIN_PASSWORD` from the env file.
+
+Once you have a real account, retire both: unflag the key on `/keys`,
+drop the env pair, restart.
+
+**If you lock yourself out**, any of these gets you back in without
+losing data:
+
+```sh
+# Add an account directly (works even with the UI unreachable):
+docker exec -it kafun /app/bin/kafun rpc \
+  'Kafun.Admin.Accounts.put_user("rescue", "a-temporary-password")'
+
+# Or reopen the UI entirely, from the host, no restart needed:
+sqlite3 /sanzu/objects/index.db "DELETE FROM admin_users; UPDATE access_keys SET admin_ui=0"
+# …then unset KAFUN_ADMIN_PASSWORD in the env file if it is set.
 ```
 
 ## 2. NPM upstream
@@ -234,6 +289,10 @@ place, only `index.db` is swapped.
 | GC status | `docker exec kafun /app/bin/kafun rpc 'Kafun.GC.status()'` |
 | Run backup ad hoc | `docker exec kafun /app/bin/kafun rpc 'Kafun.Backup.run("/data/.backups")'` |
 | Remote console | `docker exec -it kafun /app/bin/kafun remote` |
+| Add/reset an admin login | `docker exec -it kafun /app/bin/kafun rpc 'Kafun.Admin.Accounts.put_user("colin", "new-password")'` |
+| List admin logins | `docker exec kafun /app/bin/kafun rpc 'Kafun.Admin.Accounts.list_users() \|> Enum.map(& &1.username)'` |
+| Reopen a locked-out admin UI | `sqlite3 /sanzu/objects/index.db "DELETE FROM admin_users; UPDATE access_keys SET admin_ui=0"` (host, no restart) |
+| Mint a presigned upload URL | `docker exec kafun /app/bin/kafun rpc 'Kafun.Auth.SigV4.presign(:put, "https://objects.harvelab.com/bucket/key", access_key: "…", secret_key: "…", expires_in: 3600)'` |
 | Bucket counts | `docker exec kafun /app/bin/sqlite3 -readonly /data/index.db "SELECT bucket, COUNT(*) FROM objects GROUP BY bucket"` (`sqlite3` not currently in image; run from host instead) |
 | Bucket counts (host) | `sqlite3 -readonly /sanzu/objects/index.db "SELECT bucket, COUNT(*) FROM objects GROUP BY bucket"` |
 

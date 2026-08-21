@@ -43,6 +43,7 @@ defmodule Kafun.Auth do
           | :unknown_key
           | :revoked_key
           | :invalid_signature
+          | :expired_signature
           | :stream_signed_payload
           | :forbidden
 

@@ -39,6 +39,7 @@ defmodule Kafun.Application do
     if Application.get_env(:kafun, :start_children?, true) do
       bootstrap_buckets()
       bootstrap_env_keys()
+      Kafun.Admin.Accounts.bootstrap_from_env()
       encrypt_secrets_at_rest()
     end
 

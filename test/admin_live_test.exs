@@ -26,8 +26,12 @@ defmodule KafunAdminLiveTest do
     :ok = Index.ensure_bucket("upbucket")
     File.mkdir_p!(Path.join(tmp, "upbucket"))
 
+    previous_password = Application.get_env(:kafun, :admin_password)
+    Application.put_env(:kafun, :admin_password, nil)
+
     on_exit(fn ->
       Application.put_env(:kafun, :root, previous_root)
+      Application.put_env(:kafun, :admin_password, previous_password)
       Application.delete_env(:kafun, :admin_max_upload_files)
       File.rm_rf!(tmp)
     end)
@@ -139,4 +143,170 @@ defmodule KafunAdminLiveTest do
       assert Enum.map(keys, & &1.key) |> Enum.sort() == ["batch-1.bin", "batch-2.bin"]
     end
   end
+  describe "admin login" do
+    alias Kafun.Admin.Accounts
+
+    defp sign_in(conn, username, password) do
+      conn
+      |> Phoenix.ConnTest.dispatch(@endpoint, :post, "/login", %{
+        "username" => username,
+        "password" => password,
+        "return_to" => "/buckets"
+      })
+    end
+
+    test "with no credentials configured the dashboard is reachable" do
+      conn = get(build_conn(), "/buckets")
+      assert html_response(conn, 200) =~ "Buckets"
+    end
+
+    test "creating a user locks the dashboard" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = get(build_conn(), "/buckets")
+      assert redirected_to(conn) == "/login?return_to=%2Fbuckets"
+    end
+
+    test "an unauthenticated LiveView request never mounts" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      assert {:error, {:redirect, %{to: "/login?return_to=%2Fbuckets"}}} =
+               live(build_conn(), "/buckets")
+    end
+
+    test "signing in with the right password reaches the dashboard and stays signed in" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = sign_in(build_conn(), "colin", "a-good-password")
+      assert redirected_to(conn) == "/buckets"
+
+      # The session cookie carries across to the next request.
+      signed_in = conn |> recycle() |> get("/buckets")
+      assert html_response(signed_in, 200) =~ "Buckets"
+
+      # …and the LiveView socket mounts on the same session.
+      assert {:ok, _lv, html} = live(conn |> recycle(), "/buckets")
+      assert html =~ "colin"
+    end
+
+    test "the wrong password re-renders the form with 401 and no session" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = sign_in(build_conn(), "colin", "wrong-password")
+      body = html_response(conn, 401)
+      assert body =~ "were not accepted"
+
+      assert conn |> recycle() |> get("/buckets") |> redirected_to() =~ "/login"
+    end
+
+    test "an admin_ui access key signs in at the same form" do
+      :ok = Index.create_access_key("ADMKEY", "adm-secret", "")
+      :ok = Index.set_access_key_admin_ui("ADMKEY", true)
+
+      conn = sign_in(build_conn(), "ADMKEY", "adm-secret")
+      assert redirected_to(conn) == "/buckets"
+      assert conn |> recycle() |> get("/buckets") |> html_response(200) =~ "Buckets"
+    end
+
+    test "signing out ends the session" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+      conn = sign_in(build_conn(), "colin", "a-good-password")
+
+      out =
+        conn
+        |> recycle()
+        |> Phoenix.ConnTest.dispatch(@endpoint, :post, "/logout", %{})
+
+      assert redirected_to(out) == "/login?signed_out=1"
+      assert out |> recycle() |> get("/buckets") |> redirected_to() =~ "/login"
+    end
+
+    test "return_to brings you back to the page you asked for" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn = get(build_conn(), "/keys")
+      assert redirected_to(conn) == "/login?return_to=%2Fkeys"
+
+      resumed =
+        build_conn()
+        |> Phoenix.ConnTest.dispatch(@endpoint, :post, "/login", %{
+          "username" => "colin",
+          "password" => "a-good-password",
+          "return_to" => "/keys"
+        })
+
+      assert redirected_to(resumed) == "/keys"
+    end
+
+    test "return_to cannot be pointed off-site" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      for hostile <- ["https://evil.example/steal", "//evil.example", "javascript:alert(1)"] do
+        conn =
+          build_conn()
+          |> Phoenix.ConnTest.dispatch(@endpoint, :post, "/login", %{
+            "username" => "colin",
+            "password" => "a-good-password",
+            "return_to" => hostile
+          })
+
+        assert redirected_to(conn) == "/", "expected #{hostile} to be refused"
+      end
+    end
+
+    test "the login page renders without the app nav" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      body = build_conn() |> get("/login") |> html_response(200)
+      assert body =~ "Sign in"
+      refute body =~ ~s|class="brand"|
+    end
+  end
+
+  describe "UsersLive" do
+    alias Kafun.Admin.Accounts
+
+    test "creating the first user through the UI locks the dashboard" do
+      {:ok, lv, html} = live(build_conn(), "/users")
+      assert html =~ "currently <strong>open</strong>" or html =~ "currently"
+
+      lv
+      |> form("form[phx-submit=create]", %{username: "colin", password: "a-good-password"})
+      |> render_submit()
+
+      assert Accounts.auth_configured?()
+      assert {:ok, %{kind: :user}} = Accounts.authenticate("colin", "a-good-password")
+    end
+
+    test "a short password is refused with an explanation" do
+      {:ok, lv, _} = live(build_conn(), "/users")
+
+      html =
+        lv
+        |> form("form[phx-submit=create]", %{username: "colin", password: "short"})
+        |> render_submit()
+
+      assert html =~ "at least 8 characters"
+      assert Accounts.list_users() == []
+    end
+
+    test "the last user cannot be deleted from the UI" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn =
+        build_conn()
+        |> Phoenix.ConnTest.dispatch(@endpoint, :post, "/login", %{
+          "username" => "colin",
+          "password" => "a-good-password",
+          "return_to" => "/users"
+        })
+
+      {:ok, lv, _} = live(recycle(conn), "/users")
+
+      html = lv |> element("button[phx-value-username=colin]", "Delete") |> render_click()
+      assert html =~ "only admin user"
+      assert length(Accounts.list_users()) == 1
+    end
+  end
+
 end

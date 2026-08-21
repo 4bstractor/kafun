@@ -20,6 +20,7 @@
       header nav a { padding: 0.25rem 0; color: #c9d1d9; }
       header nav a.active, header nav a:hover { color: #58a6ff; }
       main { padding: 1.5rem 1.25rem; max-width: 1200px; margin: 0 auto; }
+      main.bare { padding: 0; max-width: none; }
       h1 { margin: 0 0 1rem; font-size: 1.4rem; color: #f0f6fc; }
       h2 { font-size: 1.05rem; color: #e6edf3; margin: 1.5rem 0 0.5rem; }
       table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
@@ -105,6 +106,39 @@
       .upload-failed ul { margin: 0.4rem 0 0 1.25rem; color: #8b949e; }
       .pill-public { color: #58a6ff; border-color: #1f3a5b;
                      background: #0d2440; margin-left: 0.5rem; }
+      header .session { margin-left: auto; display: flex; align-items: center;
+                        gap: 0.75rem; color: #8b949e; font-size: 0.85rem; }
+      header .session form { margin: 0; }
+      .login-wrap { display: flex; align-items: center; justify-content: center;
+                    min-height: 100vh; padding: 2rem 1rem; }
+      .login-card { width: 100%; max-width: 22rem; padding: 1.75rem;
+                    background: #161b22; border: 1px solid #30363d;
+                    border-radius: 10px; }
+      .login-brand { margin: 0; font-size: 1.6rem; color: #f0f6fc; }
+      .login-sub { margin: 0 0 1.5rem; color: #8b949e; letter-spacing: 0.08em; }
+      .login-label { display: block; margin: 0.9rem 0 0.3rem; color: #8b949e;
+                     font-size: 0.85rem; }
+      .login-remember { display: flex; gap: 0.5rem; align-items: center;
+                        margin: 1rem 0 1.25rem; color: #c9d1d9;
+                        font-size: 0.85rem; cursor: pointer; }
+      .login-remember input { width: auto; }
+      .login-submit { width: 100%; padding: 0.5rem; }
+      .login-hint { margin: 1.25rem 0 0; color: #6e7681; font-size: 0.78rem;
+                    line-height: 1.5; }
+      .copy-menu { position: relative; display: inline-block; }
+      .copy-menu-items { position: absolute; z-index: 10; top: calc(100% + 4px);
+                         left: 0; min-width: 9rem; padding: 0.25rem;
+                         background: #161b22; border: 1px solid #30363d;
+                         border-radius: 6px; }
+      .copy-menu-items button { display: block; width: 100%; text-align: left;
+                                padding: 0.3rem 0.6rem; background: transparent;
+                                border: none; color: #c9d1d9; cursor: pointer;
+                                font: inherit; border-radius: 4px; }
+      .copy-menu-items button:hover { background: #21262d; color: #58a6ff; }
+      .copy-link-row { display: flex; gap: 0.5rem; align-items: center;
+                       margin-top: 0.75rem; }
+      .copy-link-row input { font-size: 0.8rem; }
+      .copy-link-row .pill { white-space: nowrap; }
     </style>
     <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix.js"}></script>
     <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix_live_view.js"}></script>
@@ -169,16 +203,24 @@
     </script>
   </head>
   <body>
-    <header>
+    <header :if={assigns[:hide_nav] != true}>
       <span class="brand">kafun</span>
       <nav class="row">
         <.link navigate={~p"/buckets"}>Buckets</.link>
         <.link navigate={~p"/uploads"}>Uploads</.link>
         <.link navigate={~p"/keys"}>Keys</.link>
+        <.link navigate={~p"/users"}>Users</.link>
         <.link navigate={~p"/status"}>Status</.link>
       </nav>
+      <div :if={assigns[:current_identity]} class="session">
+        <span>{@current_identity.name}</span>
+        <form method="post" action="/logout">
+          <input type="hidden" name="_csrf_token" value={get_csrf_token()} />
+          <button type="submit" class="btn btn-link">Sign out</button>
+        </form>
+      </div>
     </header>
-    <main>
+    <main class={if assigns[:hide_nav] == true, do: "bare"}>
       {@inner_content}
     </main>
   </body>
