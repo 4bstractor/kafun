@@ -216,6 +216,49 @@ defmodule Kafun.Index do
   @spec admin_ui_keys?() :: boolean()
   def admin_ui_keys?, do: GenServer.call(@name, :admin_ui_keys?)
 
+  ## Admin UI users.
+  ##
+  ## Separate from `access_keys` on purpose: an access key is a machine
+  ## credential for the S3 wire, a user is a person logging into the admin
+  ## UI. They authenticate through the same form (see `Kafun.Admin.Accounts`)
+  ## but nothing else about them is shared — a user has no grants and can
+  ## never sign an S3 request.
+
+  @type admin_user_record :: %{
+          username: String.t(),
+          password_hash: String.t(),
+          created_at: integer(),
+          last_login_at: integer() | nil
+        }
+
+  @doc """
+  Create the user, or replace an existing user's password hash. The caller
+  is responsible for hashing — the Index never sees a plaintext password.
+  """
+  @spec put_admin_user(String.t(), String.t()) :: :ok
+  def put_admin_user(username, password_hash) do
+    GenServer.call(@name, {:put_admin_user, username, password_hash})
+  end
+
+  @spec get_admin_user(String.t()) :: {:ok, admin_user_record()} | :not_found
+  def get_admin_user(username), do: GenServer.call(@name, {:get_admin_user, username})
+
+  @spec list_admin_users() :: [admin_user_record()]
+  def list_admin_users, do: GenServer.call(@name, :list_admin_users)
+
+  @spec delete_admin_user(String.t()) :: :ok | :not_found | :last_user
+  def delete_admin_user(username), do: GenServer.call(@name, {:delete_admin_user, username})
+
+  @doc "How many admin users exist. Zero means password login is not configured yet."
+  @spec count_admin_users() :: non_neg_integer()
+  def count_admin_users, do: GenServer.call(@name, :count_admin_users)
+
+  @doc "Best-effort touch of last_login_at. Cast — never blocks the login path."
+  @spec touch_admin_user_login(String.t()) :: :ok
+  def touch_admin_user_login(username) do
+    GenServer.cast(@name, {:touch_admin_user_login, username, System.system_time(:second)})
+  end
+
   @doc """
   One-way migration: encrypt any plaintext, non-empty secrets under the
   current master key. No-op when the vault is disabled. Returns the number
@@ -339,6 +382,16 @@ defmodule Kafun.Index do
         created_at   INTEGER NOT NULL,
         revoked_at   INTEGER,
         last_used_at INTEGER
+      ) WITHOUT ROWID
+      """)
+
+    :ok =
+      Sqlite3.execute(conn, """
+      CREATE TABLE IF NOT EXISTS admin_users (
+        username      TEXT PRIMARY KEY,
+        password_hash TEXT NOT NULL,
+        created_at    INTEGER NOT NULL,
+        last_login_at INTEGER
       ) WITHOUT ROWID
       """)
 
@@ -470,6 +523,26 @@ defmodule Kafun.Index do
         prep(conn, "UPDATE access_keys SET description = ? WHERE id = ?"),
       set_access_key_admin_ui:
         prep(conn, "UPDATE access_keys SET admin_ui = ? WHERE id = ?"),
+      upsert_admin_user:
+        prep(conn, """
+        INSERT INTO admin_users (username, password_hash, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash
+        """),
+      get_admin_user:
+        prep(conn, """
+        SELECT username, password_hash, created_at, last_login_at
+        FROM admin_users WHERE username = ?
+        """),
+      list_admin_users:
+        prep(conn, """
+        SELECT username, password_hash, created_at, last_login_at
+        FROM admin_users ORDER BY username
+        """),
+      delete_admin_user: prep(conn, "DELETE FROM admin_users WHERE username = ?"),
+      count_admin_users: prep(conn, "SELECT COUNT(*) FROM admin_users"),
+      touch_admin_user_login:
+        prep(conn, "UPDATE admin_users SET last_login_at = ? WHERE username = ?"),
       admin_ui_keys:
         prep(conn, """
         SELECT 1 FROM access_keys
@@ -730,6 +803,43 @@ defmodule Kafun.Index do
 
   def handle_call(:admin_ui_keys?, _from, state) do
     {:reply, fetch_one(state, :admin_ui_keys, []) != nil, state}
+  end
+
+  def handle_call({:put_admin_user, username, hash}, _from, state) do
+    run(state, :upsert_admin_user, [username, hash, System.system_time(:second)])
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:get_admin_user, username}, _from, state) do
+    case fetch_one(state, :get_admin_user, [username]) do
+      nil -> {:reply, :not_found, state}
+      row -> {:reply, {:ok, admin_user_row(row)}, state}
+    end
+  end
+
+  def handle_call(:list_admin_users, _from, state) do
+    {:reply, state |> fetch_all(:list_admin_users, []) |> Enum.map(&admin_user_row/1), state}
+  end
+
+  def handle_call({:delete_admin_user, username}, _from, state) do
+    cond do
+      fetch_one(state, :get_admin_user, [username]) == nil ->
+        {:reply, :not_found, state}
+
+      # Refuse to remove the last account — that is how an operator locks
+      # themselves out of their own admin UI. `Kafun.Admin.Accounts` surfaces
+      # this as an error on the /users page.
+      admin_user_count(state) <= 1 ->
+        {:reply, :last_user, state}
+
+      true ->
+        run(state, :delete_admin_user, [username])
+        {:reply, :ok, state}
+    end
+  end
+
+  def handle_call(:count_admin_users, _from, state) do
+    {:reply, admin_user_count(state), state}
   end
 
   def handle_call(:encrypt_plaintext_secrets, _from, state) do
@@ -1004,6 +1114,11 @@ defmodule Kafun.Index do
     {:noreply, state}
   end
 
+  def handle_cast({:touch_admin_user_login, username, ts}, state) do
+    run(state, :touch_admin_user_login, [ts, username])
+    {:noreply, state}
+  end
+
   @impl true
   def terminate(_reason, %State{conn: conn, stmts: stmts}) do
     Enum.each(stmts, fn {_, s} -> Sqlite3.release(conn, s) end)
@@ -1094,6 +1209,22 @@ defmodule Kafun.Index do
 
   defp bool_to_int(true), do: 1
   defp bool_to_int(false), do: 0
+
+  defp admin_user_row([username, password_hash, created_at, last_login_at]) do
+    %{
+      username: username,
+      password_hash: password_hash,
+      created_at: created_at,
+      last_login_at: last_login_at
+    }
+  end
+
+  defp admin_user_count(state) do
+    case fetch_one(state, :count_admin_users, []) do
+      [n] -> n
+      nil -> 0
+    end
+  end
 
   defp access_key_row([id, secret, desc, status, created_at, revoked_at, last_used_at, admin_ui]) do
     %{
