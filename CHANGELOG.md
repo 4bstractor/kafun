@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-08-21
+
+### Added
+
+- **Presigned URLs.** `Kafun.Auth.SigV4.presign/3` mints them and
+  `verify/2` now genuinely checks them — GET and PUT, cross-verified
+  against URLs minted by real boto3. The signature covers the HTTP
+  method, the object path and the query, so a URL minted for an upload
+  cannot be replayed as a read, and `X-Amz-Expires` is enforced against
+  `X-Amz-Date` with the S3 cap of 7 days. This is what lets a machine
+  that holds no credential deposit an object: mint a short-lived PUT URL
+  from a key with write on the bucket and hand over only the URL.
+- **Admin UI login accounts.** A new `admin_users` table, a `/users`
+  page, and `mix kafun.admin_user` for creating accounts without a
+  browser. Passwords are PBKDF2-HMAC-SHA512 (600k iterations, per-user
+  salt) via OTP's `:crypto` — no new dependency and no NIF to compile.
+  `KAFUN_ADMIN_BOOTSTRAP_USER` / `KAFUN_ADMIN_BOOTSTRAP_PASSWORD` seed
+  the first account, and only while the table is empty, so leaving them
+  in a compose file cannot reset a password set in the UI.
+- **Share links** on the object page — presigned, 15 m / 1 h / 24 h /
+  7 d, naming the key that signed since rotating it is the only way to
+  revoke a link early.
+- `KAFUN_ADMIN_SESSION_DAYS` (default 30).
+
+### Changed
+
+- **The admin UI now has a login form instead of HTTP Basic.** Sign in
+  once at `/login`; a signed session cookie carries you from there, with
+  a real sign-out and a "stay signed in" option. Browsers keep no
+  durable handle on Basic credentials, which is why the key id and
+  secret ended up being kept in a file to paste from.
+  **Existing credentials keep working at the same form** — an access key
+  flagged for admin use signs in as key id / secret, and so does the
+  `KAFUN_ADMIN_USER` / `KAFUN_ADMIN_PASSWORD` pair — so a deployment
+  locked to a flagged key needs no change before upgrading. Scripts that
+  drove the admin UI with an `Authorization: Basic` header will need to
+  sign in and carry the cookie.
+- Admin image previews are now presigned rather than relying on an
+  unverified credential in the query string. **`KAFUN_PUBLIC_S3_URL`
+  matters more than it did**: the signature covers `Host`, so it must
+  match what the browser actually requests, not merely be reachable.
+
+### Security
+
+- **A querystring naming a known access key is no longer accepted as
+  authentication.** `verify/2` previously took any request carrying
+  `X-Amz-Credential=<known key id>/…` as authenticated without checking
+  a signature, so knowing a key's *id* was enough to read the buckets
+  that key could reach. Keys that have a secret must now present a valid
+  signature. Keys bootstrapped from `KAFUN_KEYS` have no secret on file
+  and still pass unverified, exactly as they do on the header path —
+  rotating them to real secrets closes the last of this.
+- Admin login rejections are indistinguishable from one another in both
+  message and timing, so the form cannot be used to enumerate usernames
+  or access-key ids. The session id is renewed on sign-in, and
+  `return_to` is restricted to local paths.
+
 ## [0.4.2] — 2026-07-05
 
 ### Changed
