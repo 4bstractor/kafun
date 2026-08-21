@@ -1303,6 +1303,204 @@ defmodule KafunTest do
     end
   end
 
+  describe "Admin.Accounts (password hashing)" do
+    alias Kafun.Admin.Accounts
+
+    test "a hash verifies against its own password and nothing else" do
+      hash = Accounts.hash_password("correct horse battery staple")
+
+      assert Accounts.verify_password("correct horse battery staple", hash)
+      refute Accounts.verify_password("Correct horse battery staple", hash)
+      refute Accounts.verify_password("", hash)
+    end
+
+    test "the same password hashes differently every time — the salt is random" do
+      a = Accounts.hash_password("same-password")
+      b = Accounts.hash_password("same-password")
+
+      refute a == b
+      assert Accounts.verify_password("same-password", a)
+      assert Accounts.verify_password("same-password", b)
+    end
+
+    test "the stored form is self-describing" do
+      assert ["pbkdf2-sha512", iters, salt, hash] =
+               String.split(Accounts.hash_password("whatever"), "$")
+
+      assert {n, ""} = Integer.parse(iters)
+      assert n >= 210_000, "iteration count should not drop below the OWASP floor"
+      assert {:ok, salt} = Base.decode64(salt)
+      assert byte_size(salt) == 16
+      assert {:ok, hash} = Base.decode64(hash)
+      assert byte_size(hash) == 64
+    end
+
+    test "a hash written at a different iteration count still verifies" do
+      # Raising @iterations must not invalidate existing passwords: the count
+      # travels with the hash and is what verification uses.
+      salt = :crypto.strong_rand_bytes(16)
+      derived = :crypto.pbkdf2_hmac(:sha512, "legacy-pw", salt, 1000, 64)
+
+      stored =
+        Enum.join(["pbkdf2-sha512", 1000, Base.encode64(salt), Base.encode64(derived)], "$")
+
+      assert Accounts.verify_password("legacy-pw", stored)
+      refute Accounts.verify_password("other-pw", stored)
+    end
+
+    test "a corrupt hash fails closed instead of raising" do
+      for bad <- ["", "garbage", "pbkdf2-sha512$", "pbkdf2-sha512$0$aaaa$bbbb",
+                  "pbkdf2-sha512$abc$aaaa$bbbb", "pbkdf2-sha512$1000$!!!$bbbb",
+                  "bcrypt$1000$aa$bb"] do
+        refute Accounts.verify_password("anything", bad), "expected #{inspect(bad)} to fail"
+      end
+    end
+  end
+
+  describe "Admin.Accounts (users and authentication)" do
+    alias Kafun.Admin.Accounts
+
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-accounts-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      previous = Application.get_env(:kafun, :admin_password)
+      Application.put_env(:kafun, :admin_password, nil)
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :admin_password, previous)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    test "a created user authenticates and a wrong password does not" do
+      assert :ok = Accounts.put_user("colin", "a-good-password")
+
+      assert {:ok, %{kind: :user, name: "colin"}} =
+               Accounts.authenticate("colin", "a-good-password")
+
+      assert :error = Accounts.authenticate("colin", "a-bad-password")
+      assert :error = Accounts.authenticate("nobody", "a-good-password")
+      assert :error = Accounts.authenticate("colin", "")
+    end
+
+    test "the plaintext password is never stored" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+      assert {:ok, %{password_hash: hash}} = Index.get_admin_user("colin")
+
+      refute hash =~ "a-good-password"
+      assert String.starts_with?(hash, "pbkdf2-sha512$")
+    end
+
+    test "usernames and passwords are validated before storage" do
+      assert {:error, {:password_too_short, 8}} = Accounts.put_user("colin", "short")
+      assert {:error, :invalid_username} = Accounts.put_user("has space", "a-good-password")
+      assert {:error, :invalid_username} = Accounts.put_user("", "a-good-password")
+      assert {:error, :password_too_long} = Accounts.put_user("colin", String.duplicate("x", 1025))
+
+      assert [] == Accounts.list_users()
+    end
+
+    test "putting an existing user replaces the password" do
+      :ok = Accounts.put_user("colin", "first-password")
+      :ok = Accounts.put_user("colin", "second-password")
+
+      assert length(Accounts.list_users()) == 1
+      assert :error = Accounts.authenticate("colin", "first-password")
+      assert {:ok, _} = Accounts.authenticate("colin", "second-password")
+    end
+
+    test "the last user cannot be deleted" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+      assert :last_user = Accounts.delete_user("colin")
+
+      :ok = Accounts.put_user("second", "another-password")
+      assert :ok = Accounts.delete_user("colin")
+      assert :error = Accounts.authenticate("colin", "a-good-password")
+
+      assert :last_user = Accounts.delete_user("second")
+      assert :not_found = Accounts.delete_user("ghost")
+    end
+
+    test "an admin_ui-flagged access key authenticates at the same form" do
+      :ok = Index.create_access_key("ADMKEY", "adm-secret", "")
+      :ok = Index.set_access_key_admin_ui("ADMKEY", true)
+
+      assert {:ok, %{kind: :access_key, name: "ADMKEY"}} =
+               Accounts.authenticate("ADMKEY", "adm-secret")
+
+      assert :error = Accounts.authenticate("ADMKEY", "wrong")
+    end
+
+    test "unflagged, revoked and empty-secret keys are not accepted" do
+      :ok = Index.create_access_key("NOFLAG", "no-flag-secret", "")
+      assert :error = Accounts.authenticate("NOFLAG", "no-flag-secret")
+
+      :ok = Index.create_access_key("GONE", "gone-secret", "")
+      :ok = Index.set_access_key_admin_ui("GONE", true)
+      :ok = Index.revoke_access_key("GONE")
+      assert :error = Accounts.authenticate("GONE", "gone-secret")
+
+      :ok = Index.create_access_key("ENVKEY", "", "env-bootstrap")
+      :ok = Index.set_access_key_admin_ui("ENVKEY", true)
+      assert :error = Accounts.authenticate("ENVKEY", "")
+      refute Index.admin_ui_keys?()
+    end
+
+    test "key auth works with the vault enabled (encrypted secret at rest)" do
+      Application.put_env(:kafun, :master_key, "adm-master")
+      on_exit(fn -> Application.delete_env(:kafun, :master_key) end)
+
+      :ok = Index.create_access_key("VADM", "vault-adm-secret", "")
+      :ok = Index.set_access_key_admin_ui("VADM", true)
+
+      assert {:ok, %{kind: :access_key}} = Accounts.authenticate("VADM", "vault-adm-secret")
+    end
+
+    test "the env credential pair authenticates" do
+      Application.put_env(:kafun, :admin_password, "hunter2")
+
+      assert {:ok, %{kind: :env, name: "admin"}} = Accounts.authenticate("admin", "hunter2")
+      assert :error = Accounts.authenticate("admin", "wrong")
+      assert :error = Accounts.authenticate("someone", "hunter2")
+    end
+
+    test "a user shadows an access key with the same name" do
+      :ok = Index.create_access_key("shared", "key-secret", "")
+      :ok = Index.set_access_key_admin_ui("shared", true)
+      :ok = Accounts.put_user("shared", "user-password")
+
+      assert {:ok, %{kind: :user}} = Accounts.authenticate("shared", "user-password")
+      # The key's own secret still works — both are valid credentials for it.
+      assert {:ok, %{kind: :access_key}} = Accounts.authenticate("shared", "key-secret")
+    end
+
+    test "auth_configured? tracks each of the three sources independently" do
+      refute Accounts.auth_configured?()
+
+      # An admin_ui key on its own closes the UI…
+      :ok = Index.create_access_key("K", "s", "")
+      :ok = Index.set_access_key_admin_ui("K", true)
+      assert Accounts.auth_configured?()
+      :ok = Index.set_access_key_admin_ui("K", false)
+      refute Accounts.auth_configured?()
+
+      # …so does the env pair on its own…
+      Application.put_env(:kafun, :admin_password, "hunter2")
+      assert Accounts.auth_configured?()
+      Application.put_env(:kafun, :admin_password, nil)
+      refute Accounts.auth_configured?()
+
+      # …and so does a user. Users are one-way: the last one can't be
+      # deleted, so this is the end of the sequence.
+      :ok = Accounts.put_user("colin", "a-good-password")
+      assert Accounts.auth_configured?()
+    end
+  end
+
   describe "Admin.Auth (admin UI gate)" do
     alias Kafun.Admin.Auth, as: AdminAuth
 
