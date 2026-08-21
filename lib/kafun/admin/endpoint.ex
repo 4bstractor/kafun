@@ -7,11 +7,17 @@ defmodule Kafun.Admin.Endpoint do
 
   use Phoenix.Endpoint, otp_app: :kafun
 
+  # `max_age` is how long the *cookie* stays signed for; it is deliberately
+  # generous. The session's real deadline is the `expires_at` that
+  # `Kafun.Admin.Auth` seals inside it at login and checks on every request,
+  # so `KAFUN_ADMIN_SESSION_DAYS` is enforced server-side and does not need
+  # to be known at compile time.
   @session_options [
     store: :cookie,
     key: "_kafun_admin_key",
     signing_salt: "kafun-admin-1",
-    same_site: "Lax"
+    same_site: "Lax",
+    max_age: 400 * 24 * 60 * 60
   ]
 
   socket "/live", Phoenix.LiveView.Socket,

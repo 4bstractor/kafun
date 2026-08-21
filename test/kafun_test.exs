@@ -1501,16 +1501,17 @@ defmodule KafunTest do
     end
   end
 
-  describe "Admin.Auth (admin UI gate)" do
+  describe "Admin.Auth (session gate)" do
+    alias Kafun.Admin.Accounts
     alias Kafun.Admin.Auth, as: AdminAuth
 
     setup do
       tmp = Path.join(System.tmp_dir!(), "kafun-adminauth-#{System.unique_integer([:positive])}")
       File.mkdir_p!(tmp)
-      db = Path.join(tmp, "index.db")
-      start_supervised!({Index, db_path: db})
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
 
       previous = Application.get_env(:kafun, :admin_password)
+      Application.put_env(:kafun, :admin_password, nil)
 
       on_exit(fn ->
         Application.put_env(:kafun, :admin_password, previous)
@@ -1520,77 +1521,154 @@ defmodule KafunTest do
       :ok
     end
 
-    defp admin_conn(creds \\ nil) do
-      conn = Plug.Test.conn(:get, "/")
+    defp gate(conn), do: AdminAuth.call(conn, [])
 
-      conn =
-        case creds do
-          nil -> conn
-          {u, p} -> Plug.Conn.put_req_header(conn, "authorization", "Basic " <> Base.encode64("#{u}:#{p}"))
-        end
-
-      AdminAuth.call(conn, [])
+    defp fresh_conn(path \\ "/") do
+      :get |> Plug.Test.conn(path) |> Plug.Test.init_test_session(%{})
     end
 
-    test "open when neither env password nor admin_ui keys are configured" do
-      Application.put_env(:kafun, :admin_password, nil)
-      refute admin_conn().halted
+    defp signed_in_conn(identity, opts \\ []) do
+      fresh_conn()
+      |> AdminAuth.sign_in(identity, opts)
+      |> then(fn conn -> Plug.Test.init_test_session(fresh_conn(), conn.private.plug_session) end)
     end
 
-    test "legacy env credential still works; wrong password is rejected" do
-      Application.put_env(:kafun, :admin_password, "hunter2")
+    test "with nothing configured the UI is open and nobody is signed in" do
+      conn = gate(fresh_conn())
 
-      assert admin_conn().status == 401
-      assert admin_conn({"admin", "wrong"}).status == 401
-      refute admin_conn({"admin", "hunter2"}).halted
+      refute conn.halted
+      assert conn.assigns.current_identity == nil
     end
 
-    test "an admin_ui-flagged key authenticates with id:secret" do
-      Application.put_env(:kafun, :admin_password, nil)
-      :ok = Index.create_access_key("ADMKEY", "adm-secret", "")
-      :ok = Index.set_access_key_admin_ui("ADMKEY", true)
+    test "with a user configured an anonymous request is redirected to /login" do
+      :ok = Accounts.put_user("colin", "a-good-password")
 
-      # Flagging the key locked the UI…
-      assert admin_conn().status == 401
-      # …and the key's own credential opens it.
-      refute admin_conn({"ADMKEY", "adm-secret"}).halted
-      assert admin_conn({"ADMKEY", "wrong"}).status == 401
+      conn = gate(fresh_conn())
+
+      assert conn.halted
+      assert conn.status == 302
+      assert Plug.Conn.get_resp_header(conn, "location") == ["/login"]
     end
 
-    test "keys without the flag, revoked keys, and empty passwords are rejected" do
-      Application.put_env(:kafun, :admin_password, nil)
-      :ok = Index.create_access_key("LOCK", "lock-secret", "")
-      :ok = Index.set_access_key_admin_ui("LOCK", true)
+    test "the requested page is preserved as return_to" do
+      :ok = Accounts.put_user("colin", "a-good-password")
 
-      :ok = Index.create_access_key("NOFLAG", "no-flag-secret", "")
-      assert admin_conn({"NOFLAG", "no-flag-secret"}).status == 401
+      conn = gate(fresh_conn("/buckets/photos?prefix=2026%2F"))
 
-      :ok = Index.create_access_key("GONE", "gone-secret", "")
-      :ok = Index.set_access_key_admin_ui("GONE", true)
-      :ok = Index.revoke_access_key("GONE")
-      assert admin_conn({"GONE", "gone-secret"}).status == 401
-
-      assert admin_conn({"LOCK", ""}).status == 401
+      assert [location] = Plug.Conn.get_resp_header(conn, "location")
+      assert %{"return_to" => "/buckets/photos?prefix=2026%2F"} =
+               location |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
     end
 
-    test "empty-secret keys never count: the UI stays open even if flagged directly" do
-      Application.put_env(:kafun, :admin_password, nil)
-      :ok = Index.create_access_key("ENVKEY", "", "env-bootstrap")
-      :ok = Index.set_access_key_admin_ui("ENVKEY", true)
+    test "a signed-in session passes and carries the identity" do
+      :ok = Accounts.put_user("colin", "a-good-password")
 
-      refute Index.admin_ui_keys?()
-      refute admin_conn().halted
+      conn = gate(signed_in_conn(%{kind: :user, name: "colin"}))
+
+      refute conn.halted
+      assert conn.assigns.current_identity == %{kind: :user, name: "colin"}
     end
 
-    test "key auth works with the vault enabled (encrypted secret at rest)" do
-      Application.put_env(:kafun, :admin_password, nil)
-      Application.put_env(:kafun, :master_key, "adm-master")
-      on_exit(fn -> Application.delete_env(:kafun, :master_key) end)
+    test "signing out drops the session" do
+      :ok = Accounts.put_user("colin", "a-good-password")
 
-      :ok = Index.create_access_key("VADM", "vault-adm-secret", "")
-      :ok = Index.set_access_key_admin_ui("VADM", true)
+      conn = signed_in_conn(%{kind: :user, name: "colin"})
+      refute gate(conn).halted
 
-      refute admin_conn({"VADM", "vault-adm-secret"}).halted
+      after_signout =
+        conn
+        |> AdminAuth.sign_out()
+        |> then(fn c -> Plug.Test.init_test_session(fresh_conn(), c.private.plug_session) end)
+
+      assert gate(after_signout).halted
+    end
+
+    test "an expired session is refused even though the cookie is intact" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      # A session whose sealed deadline has passed. This is the server-side
+      # expiry, independent of how long the cookie itself stays signed.
+      expired =
+        Plug.Test.init_test_session(fresh_conn(), %{
+          admin_session: %{
+            identity: %{kind: :user, name: "colin"},
+            expires_at: System.system_time(:second) - 1
+          }
+        })
+
+      assert gate(expired).halted
+    end
+
+    test "a session with no expiry, or a junk payload, is refused" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      for payload <- [
+            %{identity: %{kind: :user, name: "colin"}},
+            %{expires_at: System.system_time(:second) + 60},
+            "not-a-map",
+            nil
+          ] do
+        conn = Plug.Test.init_test_session(fresh_conn(), %{admin_session: payload})
+        assert gate(conn).halted, "expected #{inspect(payload)} to be refused"
+      end
+    end
+
+    test "remember_me picks the longer of the two windows" do
+      short = fresh_conn() |> AdminAuth.sign_in(%{kind: :user, name: "c"}, remember_me: false)
+      long = fresh_conn() |> AdminAuth.sign_in(%{kind: :user, name: "c"}, remember_me: true)
+
+      short_at = short.private.plug_session["admin_session"].expires_at
+      long_at = long.private.plug_session["admin_session"].expires_at
+
+      assert long_at > short_at
+      # Unchecked is a working day; checked is the configured window (30d).
+      assert_in_delta short_at - System.system_time(:second), 12 * 3600, 5
+      assert_in_delta long_at - System.system_time(:second), 30 * 86_400, 5
+    end
+
+    test "on_mount gates the socket independently of the plug" do
+      # The websocket is a second connection. If it trusted the page render
+      # having passed the plug, a crafted socket connect would be a way in.
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      socket = %Phoenix.LiveView.Socket{}
+
+      assert {:halt, _} = AdminAuth.on_mount(:default, %{}, %{}, socket)
+
+      assert {:halt, _} =
+               AdminAuth.on_mount(
+                 :default,
+                 %{},
+                 %{
+                   "admin_session" => %{
+                     identity: %{kind: :user, name: "colin"},
+                     expires_at: System.system_time(:second) - 1
+                   }
+                 },
+                 socket
+               )
+
+      assert {:cont, mounted} =
+               AdminAuth.on_mount(
+                 :default,
+                 %{},
+                 %{
+                   "admin_session" => %{
+                     identity: %{kind: :user, name: "colin"},
+                     expires_at: System.system_time(:second) + 60
+                   }
+                 },
+                 socket
+               )
+
+      assert mounted.assigns.current_identity == %{kind: :user, name: "colin"}
+    end
+
+    test "on_mount lets anyone in while nothing is configured" do
+      assert {:cont, mounted} =
+               AdminAuth.on_mount(:default, %{}, %{}, %Phoenix.LiveView.Socket{})
+
+      assert mounted.assigns.current_identity == nil
     end
 
     test "Index round-trips the admin_ui flag" do

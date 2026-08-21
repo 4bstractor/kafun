@@ -110,6 +110,11 @@ config :kafun, Kafun.Admin.Endpoint,
 config :kafun,
   admin_password: System.get_env("KAFUN_ADMIN_PASSWORD"),
   admin_user: System.get_env("KAFUN_ADMIN_USER", "admin"),
+  # How long a "stay signed in" admin session lasts. Enforced server-side
+  # from a timestamp sealed into the session cookie, so lowering it takes
+  # effect for every login after the change.
+  admin_session_days:
+    System.get_env("KAFUN_ADMIN_SESSION_DAYS", "30") |> String.to_integer() |> max(1),
   # Used by the admin UI's image-preview <img src=…>. Must be reachable
   # from the operator's browser. Typically the public S3 hostname.
   # Empty/unset falls back to `KAFUN_HOST:KAFUN_PORT` for local dev.

@@ -1,0 +1,53 @@
+<div class="login-wrap">
+  <form class="login-card" method="post" action="/login">
+    <input type="hidden" name="_csrf_token" value={get_csrf_token()} />
+    <input type="hidden" name="return_to" value={@return_to} />
+
+    <h1 class="login-brand">kafun</h1>
+    <p class="login-sub">admin</p>
+
+    <p :if={@error} class="flash flash-error">{@error}</p>
+    <p :if={@notice} class="flash flash-info">{@notice}</p>
+
+    <p :if={not @auth_configured?} class="flash flash-info">
+      No credentials are configured, so the admin UI is open — you can go
+      straight to <a href="/">the dashboard</a>. Create a user on the Users
+      page to lock it.
+    </p>
+
+    <label class="login-label" for="username">Username</label>
+    <input
+      type="text"
+      id="username"
+      name="username"
+      value={@username}
+      autocomplete="username"
+      autocapitalize="off"
+      autocorrect="off"
+      spellcheck="false"
+      autofocus
+      required
+    />
+
+    <label class="login-label" for="password">Password</label>
+    <input
+      type="password"
+      id="password"
+      name="password"
+      autocomplete="current-password"
+      required
+    />
+
+    <label class="login-remember">
+      <input type="checkbox" name="remember_me" value="true" checked />
+      <span>Stay signed in on this browser</span>
+    </label>
+
+    <button type="submit" class="btn btn-primary login-submit">Sign in</button>
+
+    <p class="login-hint">
+      An access key flagged for admin use signs in too — key id as the
+      username, secret as the password.
+    </p>
+  </form>
+</div>

@@ -9,19 +9,36 @@ defmodule Kafun.Admin.Router do
     plug :fetch_session
     plug :protect_from_forgery
     plug :put_secure_browser_headers
-    plug Kafun.Admin.Auth
     plug :put_root_layout, html: {Kafun.Admin.Layouts, :root}
+  end
+
+  # Everything past the login form. `Kafun.Admin.Auth` gates the HTTP
+  # request; the matching `on_mount` in the `live_session` below gates the
+  # websocket, which is a separate connection and would otherwise never see
+  # this plug.
+  pipeline :authenticated do
+    plug Kafun.Admin.Auth
   end
 
   scope "/", Kafun.Admin do
     pipe_through :browser
 
-    live "/", BucketsLive, :index
-    live "/buckets", BucketsLive, :index
-    live "/buckets/:bucket", BucketLive, :index
-    live "/buckets/:bucket/*key_parts", ObjectLive, :show
-    live "/uploads", UploadsLive, :index
-    live "/status", StatusLive, :index
-    live "/keys", KeysLive, :index
+    get "/login", SessionController, :new
+    post "/login", SessionController, :create
+    post "/logout", SessionController, :delete
+  end
+
+  scope "/", Kafun.Admin do
+    pipe_through [:browser, :authenticated]
+
+    live_session :admin, on_mount: {Kafun.Admin.Auth, :default} do
+      live "/", BucketsLive, :index
+      live "/buckets", BucketsLive, :index
+      live "/uploads", UploadsLive, :index
+      live "/status", StatusLive, :index
+      live "/keys", KeysLive, :index
+      live "/buckets/:bucket", BucketLive, :index
+      live "/buckets/:bucket/*key_parts", ObjectLive, :show
+    end
   end
 end
