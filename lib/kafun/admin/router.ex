@@ -37,6 +37,7 @@ defmodule Kafun.Admin.Router do
       live "/uploads", UploadsLive, :index
       live "/status", StatusLive, :index
       live "/keys", KeysLive, :index
+      live "/users", UsersLive, :index
       live "/buckets/:bucket", BucketLive, :index
       live "/buckets/:bucket/*key_parts", ObjectLive, :show
     end

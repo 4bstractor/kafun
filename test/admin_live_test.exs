@@ -263,4 +263,50 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "UsersLive" do
+    alias Kafun.Admin.Accounts
+
+    test "creating the first user through the UI locks the dashboard" do
+      {:ok, lv, html} = live(build_conn(), "/users")
+      assert html =~ "currently <strong>open</strong>" or html =~ "currently"
+
+      lv
+      |> form("form[phx-submit=create]", %{username: "colin", password: "a-good-password"})
+      |> render_submit()
+
+      assert Accounts.auth_configured?()
+      assert {:ok, %{kind: :user}} = Accounts.authenticate("colin", "a-good-password")
+    end
+
+    test "a short password is refused with an explanation" do
+      {:ok, lv, _} = live(build_conn(), "/users")
+
+      html =
+        lv
+        |> form("form[phx-submit=create]", %{username: "colin", password: "short"})
+        |> render_submit()
+
+      assert html =~ "at least 8 characters"
+      assert Accounts.list_users() == []
+    end
+
+    test "the last user cannot be deleted from the UI" do
+      :ok = Accounts.put_user("colin", "a-good-password")
+
+      conn =
+        build_conn()
+        |> Phoenix.ConnTest.dispatch(@endpoint, :post, "/login", %{
+          "username" => "colin",
+          "password" => "a-good-password",
+          "return_to" => "/users"
+        })
+
+      {:ok, lv, _} = live(recycle(conn), "/users")
+
+      html = lv |> element("button[phx-value-username=colin]", "Delete") |> render_click()
+      assert html =~ "only admin user"
+      assert length(Accounts.list_users()) == 1
+    end
+  end
+
 end
