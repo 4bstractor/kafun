@@ -2,18 +2,31 @@ defmodule Kafun.Auth.SigV4 do
   @moduledoc """
   AWS SigV4 — sign outbound requests *and* verify inbound ones.
 
-  Two consumers in this codebase:
+  Three consumers in this codebase:
 
   * `Kafun.Migrate` — outbound. Uses `sign/4` to attach an `Authorization`
     header to S3 client requests it makes against external endpoints.
   * `Kafun.Auth.authorize/2` — inbound. Uses `verify/2` to check the
-    `Authorization` header (or `X-Amz-Credential` querystring) on incoming
-    requests against secrets stored in the index.
+    `Authorization` header (or the `X-Amz-*` querystring of a presigned
+    URL) on incoming requests against secrets stored in the index.
+  * `Kafun.Admin.Signing` — outbound. Uses `presign/3` to mint the
+    time-limited object URLs the admin UI hands to the browser.
 
   Two payload modes for `sign/4`:
 
   * `:hash` — full hex SHA-256 of the body (used for GETs and small PUTs).
   * `:unsigned` — emits `x-amz-content-sha256: UNSIGNED-PAYLOAD`.
+
+  ## Presigned URLs
+
+  `presign/3` mints them and `verify/2` checks them. The querystring form
+  is a different canonicalisation from the header form in three ways, all
+  handled here: the credential material lives in `X-Amz-*` query params
+  rather than `Authorization`, `X-Amz-Signature` is excluded from the
+  canonical query string it is computed over, and the payload hash is the
+  literal `UNSIGNED-PAYLOAD` instead of a body digest. On top of the
+  signature check there is an `X-Amz-Expires` window (S3 caps it at 7
+  days) measured against `X-Amz-Date`.
 
   Streaming-signed payloads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and the
   `…-TRAILER` variant) are deliberately **not** verifiable here — verifying
@@ -96,6 +109,76 @@ defmodule Kafun.Auth.SigV4 do
     base_headers ++ [{"authorization", auth}]
   end
 
+  ## Outbound — presign a URL.
+
+  @max_expires_seconds 604_800
+
+  @doc """
+  Returns `url` with the `X-Amz-*` presign parameters appended, signed so
+  that `verify/2` on the receiving end accepts it without any credential
+  in the request headers.
+
+  The signature covers the `Host` header, so `url` must carry the hostname
+  the *browser* will use — behind a reverse proxy that means the public
+  hostname, not the bind address. Any query params already on `url` are
+  signed along with the presign ones and must survive to the server intact.
+
+  `opts`:
+    * `:access_key` — required
+    * `:secret_key` — required, must be non-empty
+    * `:expires_in` — seconds, default 900, capped at 604800 (7 days, the
+       S3 limit)
+    * `:region` — default `"us-east-1"`
+    * `:service` — default `"s3"`
+    * `:now` — `DateTime` override for tests; default `DateTime.utc_now/0`
+  """
+  @spec presign(atom(), URI.t() | String.t(), keyword()) :: String.t()
+  def presign(method, url, opts) do
+    uri = URI.parse(to_string(url))
+    region = Keyword.get(opts, :region, "us-east-1")
+    service = Keyword.get(opts, :service, "s3")
+    access = Keyword.fetch!(opts, :access_key)
+    secret = Keyword.fetch!(opts, :secret_key)
+    now = Keyword.get(opts, :now, DateTime.utc_now())
+
+    expires =
+      opts
+      |> Keyword.get(:expires_in, 900)
+      |> min(@max_expires_seconds)
+      |> max(1)
+
+    iso_time = Calendar.strftime(now, "%Y%m%dT%H%M%SZ")
+    iso_date = String.slice(iso_time, 0..7//1)
+    scope = "#{iso_date}/#{region}/#{service}/aws4_request"
+
+    presign_params = %{
+      "X-Amz-Algorithm" => "AWS4-HMAC-SHA256",
+      "X-Amz-Credential" => "#{access}/#{scope}",
+      "X-Amz-Date" => iso_time,
+      "X-Amz-Expires" => Integer.to_string(expires),
+      "X-Amz-SignedHeaders" => "host"
+    }
+
+    query_params = Map.merge(URI.decode_query(uri.query || ""), presign_params)
+
+    canonical_request =
+      build_canonical_request(
+        method_string(method),
+        canonical_uri(uri.path),
+        canonical_query_params(query_params),
+        build_canonical_headers([{"host", host_header(uri)}], ["host"]),
+        "host",
+        "UNSIGNED-PAYLOAD"
+      )
+
+    signature =
+      compute_signature(secret, iso_date, region, service, iso_time, scope, canonical_request)
+
+    signed = Map.put(query_params, "X-Amz-Signature", signature)
+
+    %{uri | query: canonical_query_params(signed)} |> URI.to_string()
+  end
+
   ## Inbound — verify a request.
 
   @typedoc """
@@ -112,6 +195,7 @@ defmodule Kafun.Auth.SigV4 do
              | :unknown_key
              | :revoked_key
              | :invalid_signature
+             | :expired_signature
              | :stream_signed_payload}
 
   @typedoc """
@@ -127,16 +211,8 @@ defmodule Kafun.Auth.SigV4 do
       :error ->
         {:error, :no_credentials}
 
-      {:ok, %{source: :querystring}} ->
-        # Querystring (presigned URL) verification is a different signing
-        # algorithm than the header form — the X-Amz-Signature param is
-        # excluded from the canonical query, and there's an X-Amz-Expires
-        # check. Out of scope for v1 verification — the gate falls through
-        # to the legacy "key extraction without verification" path for keys
-        # with empty secrets, which is how the admin UI's image previews
-        # already work.
-        {:ok, creds} = extract_credentials(conn)
-        handle_querystring(creds, secret_lookup)
+      {:ok, %{source: :querystring} = creds} ->
+        handle_querystring(conn, creds, secret_lookup)
 
       {:ok, %{source: :header} = creds} ->
         case secret_lookup.(creds.access_key) do
@@ -148,15 +224,107 @@ defmodule Kafun.Auth.SigV4 do
     end
   end
 
-  defp handle_querystring(creds, secret_lookup) do
+  defp handle_querystring(conn, creds, secret_lookup) do
     case secret_lookup.(creds.access_key) do
-      :not_found -> {:error, :unknown_key}
-      :revoked -> {:error, :revoked_key}
-      # Querystring presigned with a real secret is not yet verified — accept
-      # without check. Will be tightened in a follow-up branch.
-      _ -> {:ok, :unverified, creds.access_key}
+      :not_found ->
+        {:error, :unknown_key}
+
+      :revoked ->
+        {:error, :revoked_key}
+
+      # Legacy env-bootstrapped key with no secret on file — nothing to
+      # verify against, same bypass the header form grants it.
+      :empty_secret ->
+        {:ok, :unverified, creds.access_key}
+
+      {:ok, secret} ->
+        if creds.complete? do
+          verify_querystring_signature(conn, creds, secret)
+        else
+          # A key that *has* a secret presented a bare `X-Amz-Credential`
+          # with no signature. That was accepted before presign verification
+          # existed; now it is exactly the forgery the signature prevents.
+          {:error, :invalid_signature}
+        end
     end
   end
+
+  defp verify_querystring_signature(conn, creds, secret) do
+    cond do
+      creds.algorithm != "AWS4-HMAC-SHA256" ->
+        {:error, :invalid_signature}
+
+      not within_expiry?(creds) ->
+        {:error, :expired_signature}
+
+      true ->
+        canonical_request =
+          build_canonical_request(
+            String.upcase(conn.method),
+            canonical_uri(conn.request_path),
+            # X-Amz-Signature is the one param excluded from what it signs.
+            canonical_query_string(conn.query_string, exclude: ["X-Amz-Signature"]),
+            build_canonical_headers(conn.req_headers, creds.signed_headers),
+            Enum.join(creds.signed_headers, ";"),
+            presigned_payload_hash(conn, creds)
+          )
+
+        expected =
+          compute_signature(
+            secret,
+            creds.date,
+            creds.region,
+            creds.service,
+            creds.iso_time,
+            creds.scope,
+            canonical_request
+          )
+
+        if Plug.Crypto.secure_compare(expected, creds.signature) do
+          {:ok, :verified, creds.access_key}
+        else
+          {:error, :invalid_signature}
+        end
+    end
+  end
+
+  # Presigned requests sign the literal `UNSIGNED-PAYLOAD` — the body isn't
+  # known when the URL is minted. A client that opts into signing the digest
+  # anyway has to list the header, so honour it when it's in SignedHeaders.
+  defp presigned_payload_hash(conn, creds) do
+    if "x-amz-content-sha256" in creds.signed_headers do
+      first_req_header(conn, "x-amz-content-sha256") || "UNSIGNED-PAYLOAD"
+    else
+      "UNSIGNED-PAYLOAD"
+    end
+  end
+
+  # The URL is valid for `X-Amz-Expires` seconds from `X-Amz-Date`. The
+  # small backwards allowance absorbs clock skew between the machine that
+  # minted the URL and this one; without it a freshly-minted link can be
+  # rejected as "not yet valid".
+  @clock_skew_seconds 300
+
+  defp within_expiry?(creds) do
+    with {:ok, signed_at} <- parse_amz_time(creds.iso_time),
+         {expires, ""} when expires >= 1 and expires <= @max_expires_seconds <-
+           Integer.parse(creds.expires || "") do
+      elapsed = DateTime.diff(DateTime.utc_now(), signed_at)
+      elapsed >= -@clock_skew_seconds and elapsed <= expires
+    else
+      _ -> false
+    end
+  end
+
+  defp parse_amz_time(<<y::binary-4, m::binary-2, d::binary-2, "T", hh::binary-2, mm::binary-2,
+                        ss::binary-2, "Z">>) do
+    with {:ok, date} <- Date.from_iso8601("#{y}-#{m}-#{d}"),
+         {:ok, time} <- Time.from_iso8601("#{hh}:#{mm}:#{ss}") do
+      DateTime.new(date, time, "Etc/UTC")
+    end
+  end
+
+  defp parse_amz_time(_), do: :error
 
   defp verify_header_signature(conn, creds, secret) do
     payload_hash = first_req_header(conn, "x-amz-content-sha256") || ""
@@ -250,23 +418,52 @@ defmodule Kafun.Auth.SigV4 do
     end
   end
 
+  # A presigned URL carries everything the `Authorization` header would, split
+  # across `X-Amz-*` query params. `complete?` records whether all of it is
+  # actually present: a URL bearing only `X-Amz-Credential` is the pre-presign
+  # form the admin UI used to emit, and stays extractable so empty-secret keys
+  # keep working. `handle_querystring/3` decides what each form is worth.
   defp from_querystring(conn) do
-    case URI.decode_query(conn.query_string || "") do
-      %{"X-Amz-Credential" => credential} = qs ->
-        with {:ok, [access_key | _]} <- split_credential(credential) do
+    qs = URI.decode_query(conn.query_string || "")
+
+    with %{"X-Amz-Credential" => credential} <- qs,
+         {:ok, [access_key, date, region, service, "aws4_request"]} <-
+           split_credential(credential) do
+      base = %{
+        source: :querystring,
+        access_key: access_key,
+        date: date,
+        region: region,
+        service: service,
+        scope: "#{date}/#{region}/#{service}/aws4_request",
+        complete?: false
+      }
+
+      case qs do
+        %{
+          "X-Amz-Signature" => signature,
+          "X-Amz-Date" => iso_time,
+          "X-Amz-SignedHeaders" => signed
+        } ->
           {:ok,
            %{
-             source: :querystring,
-             access_key: access_key,
-             # Other fields not extracted — querystring verification is a follow-up.
-             raw: qs
-           }}
-        else
-          _ -> :error
-        end
+             base
+             | complete?: true
+           }
+           |> Map.merge(%{
+             iso_time: iso_time,
+             signature: signature,
+             signed_headers:
+               signed |> String.split(";") |> Enum.map(&String.downcase/1) |> Enum.sort(),
+             expires: Map.get(qs, "X-Amz-Expires"),
+             algorithm: Map.get(qs, "X-Amz-Algorithm")
+           })}
 
-      _ ->
-        :error
+        _ ->
+          {:ok, base}
+      end
+    else
+      _ -> :error
     end
   end
 
@@ -359,14 +556,24 @@ defmodule Kafun.Auth.SigV4 do
     |> Enum.map_join("/", &uri_encode_segment/1)
   end
 
-  defp canonical_query_string(nil), do: ""
-  defp canonical_query_string(""), do: ""
+  defp canonical_query_string(q, opts \\ [])
+  defp canonical_query_string(nil, _opts), do: ""
+  defp canonical_query_string("", _opts), do: ""
 
-  defp canonical_query_string(q) do
+  defp canonical_query_string(q, opts) do
     q
     |> URI.decode_query()
-    |> Enum.sort_by(fn {k, _} -> k end)
-    |> Enum.map_join("&", fn {k, v} -> "#{uri_encode_segment(k)}=#{uri_encode_segment(v)}" end)
+    |> Map.drop(Keyword.get(opts, :exclude, []))
+    |> canonical_query_params()
+  end
+
+  # AWS canonical query: percent-encode each key and value with the same
+  # rules as a path segment, then sort by the *encoded* key.
+  defp canonical_query_params(params) when is_map(params) do
+    params
+    |> Enum.map(fn {k, v} -> {uri_encode_segment(k), uri_encode_segment(v)} end)
+    |> Enum.sort()
+    |> Enum.map_join("&", fn {k, v} -> "#{k}=#{v}" end)
   end
 
   # Per AWS: do NOT encode A-Z a-z 0-9 - _ . ~ ; everything else gets %XX.

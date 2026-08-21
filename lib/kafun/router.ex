@@ -223,6 +223,15 @@ defmodule Kafun.Router do
   defp auth_error(conn, :invalid_signature),
     do: error(conn, 403, "SignatureDoesNotMatch", "request signature is not valid")
 
+  defp auth_error(conn, :expired_signature),
+    do:
+      error(
+        conn,
+        403,
+        "AccessDenied",
+        "presigned URL has expired or is not yet valid"
+      )
+
   defp auth_error(conn, :stream_signed_payload),
     do:
       error(

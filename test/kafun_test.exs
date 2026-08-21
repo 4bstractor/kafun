@@ -183,16 +183,173 @@ defmodule KafunTest do
                SigV4.verify(streamed, lookup(%{"K" => "S"}))
     end
 
-    test "verify accepts a request with querystring credentials as :unverified" do
-      # Mirrors the admin UI's image-preview trick.
+    test "a bare X-Amz-Credential still authenticates an empty-secret key" do
+      # The pre-presign admin-UI preview form. There is no secret on file to
+      # check a signature against, so this stays the same bypass the header
+      # form grants those keys.
+      conn =
+        Plug.Test.conn(
+          :get,
+          "/wallpapers/foo.png?X-Amz-Credential=ENV-KEY/admin/us-east-1/s3/aws4_request"
+        )
+
+      assert {:ok, :unverified, "ENV-KEY"} = SigV4.verify(conn, lookup(%{"ENV-KEY" => :empty}))
+    end
+
+    test "a bare X-Amz-Credential is rejected for a key that has a secret" do
+      # This is the tightening: naming a real key in the querystring used to
+      # be enough to read its buckets. Now it must carry a signature.
       conn =
         Plug.Test.conn(
           :get,
           "/wallpapers/foo.png?X-Amz-Credential=AKID0/admin/us-east-1/s3/aws4_request"
         )
 
-      assert {:ok, :unverified, "AKID0"} =
+      assert {:error, :invalid_signature} =
                SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+  end
+
+  describe "Auth.SigV4 (presigned URLs)" do
+    alias Kafun.Auth.SigV4
+
+    # Turn a presigned URL back into the conn the server would see for it.
+    defp presigned_conn(method, url) do
+      uri = URI.parse(url)
+      target = uri.path <> if(uri.query in [nil, ""], do: "", else: "?" <> uri.query)
+      conn = Plug.Test.conn(method, target)
+      %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+    end
+
+    defp presign_url(opts) do
+      SigV4.presign(
+        Keyword.get(opts, :method, :get),
+        Keyword.get(opts, :url, "http://www.example.com/wallpapers/foo.png"),
+        Keyword.merge(
+          [access_key: "AKID0", secret_key: "supersecret", expires_in: 900],
+          Keyword.take(opts, [:access_key, :secret_key, :now, :expires_in, :region, :service])
+        )
+      )
+    end
+
+    test "presign emits every parameter S3 clients expect" do
+      qs =
+        presign_url(now: @fixed_now) |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+
+      assert qs["X-Amz-Algorithm"] == "AWS4-HMAC-SHA256"
+      assert qs["X-Amz-Credential"] == "AKID0/20260505/us-east-1/s3/aws4_request"
+      assert qs["X-Amz-Date"] == "20260505T120000Z"
+      assert qs["X-Amz-Expires"] == "900"
+      assert qs["X-Amz-SignedHeaders"] == "host"
+      assert String.match?(qs["X-Amz-Signature"], ~r/^[0-9a-f]{64}$/)
+    end
+
+    test "a freshly-presigned GET verifies" do
+      conn = presigned_conn(:get, presign_url([]))
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "a presigned PUT verifies — the method is part of what is signed" do
+      url = presign_url(method: :put)
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(presigned_conn(:put, url), lookup(%{"AKID0" => "supersecret"}))
+
+      # The same URL replayed as a GET must not verify: a URL minted for an
+      # upload cannot be turned into a read of the same object.
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "the wrong secret does not verify" do
+      conn = presigned_conn(:get, presign_url([]))
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "different-secret"}))
+    end
+
+    test "tampering with the key path invalidates the signature" do
+      url = presign_url([])
+      tampered = String.replace(url, "/wallpapers/foo.png", "/wallpapers/secret.png")
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, tampered), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "extending X-Amz-Expires in the URL invalidates the signature" do
+      url = presign_url([])
+      tampered = String.replace(url, "X-Amz-Expires=900", "X-Amz-Expires=604800")
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, tampered), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "an expired URL is rejected even though its signature is good" do
+      stale = DateTime.add(DateTime.utc_now(), -3600, :second)
+      conn = presigned_conn(:get, presign_url(now: stale, expires_in: 900))
+
+      assert {:error, :expired_signature} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "a URL still inside its window is accepted" do
+      recent = DateTime.add(DateTime.utc_now(), -60, :second)
+      conn = presigned_conn(:get, presign_url(now: recent, expires_in: 900))
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "a URL dated far in the future is rejected — skew allowance is bounded" do
+      ahead = DateTime.add(DateTime.utc_now(), 3600, :second)
+      conn = presigned_conn(:get, presign_url(now: ahead, expires_in: 900))
+
+      assert {:error, :expired_signature} =
+               SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "expires_in is capped at the S3 maximum of 7 days" do
+      qs =
+        presign_url(expires_in: 30 * 86_400)
+        |> URI.parse()
+        |> Map.fetch!(:query)
+        |> URI.decode_query()
+
+      assert qs["X-Amz-Expires"] == "604800"
+    end
+
+    test "query params already on the URL are signed and survive" do
+      url =
+        presign_url(url: "http://www.example.com/wallpapers/foo.png?response-content-type=image%2Fpng")
+
+      qs = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      assert qs["response-content-type"] == "image/png"
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
+
+      # Dropping the extra param breaks the signature — it was part of it.
+      stripped = String.replace(url, "&response-content-type=image%2Fpng", "")
+      refute stripped == url
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(presigned_conn(:get, stripped), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "keys with characters that need encoding round-trip" do
+      url = presign_url(url: "http://www.example.com/wallpapers/a%20b/%E6%A1%9C.png")
+
+      assert {:ok, :verified, "AKID0"} =
+               SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
+    end
+
+    test "an unknown or revoked key is reported as such, not as a bad signature" do
+      conn = presigned_conn(:get, presign_url([]))
+
+      assert {:error, :unknown_key} = SigV4.verify(conn, lookup(%{}))
+      assert {:error, :revoked_key} = SigV4.verify(conn, lookup(%{"AKID0" => :revoked}))
     end
   end
 
@@ -600,6 +757,144 @@ defmodule KafunTest do
 
       assert conn.status == 403
       assert conn.resp_body =~ "InvalidAccessKeyId"
+    end
+  end
+
+  describe "Router presigned URL gate" do
+    alias Kafun.Auth.SigV4
+    alias Kafun.Index
+
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-presign-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      Application.put_env(:kafun, :root, tmp)
+
+      previous = Application.get_env(:kafun, :auth_disabled?, false)
+      Application.put_env(:kafun, :auth_disabled?, false)
+
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      Index.ensure_bucket("photos")
+      Index.ensure_bucket("locked")
+      Index.create_access_key("PSKEY", "ps-secret", "presign test")
+      Index.upsert_grant("PSKEY", "photos", :write)
+
+      Index.create_access_key("READER", "reader-secret", "read-only")
+      Index.upsert_grant("READER", "photos", :read)
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :auth_disabled?, previous)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    # Drive a presigned URL through the router the way a browser would:
+    # no Authorization header, everything in the querystring.
+    defp presigned_router_call(method, url, body \\ "") do
+      uri = URI.parse(url)
+      target = uri.path <> if(uri.query in [nil, ""], do: "", else: "?" <> uri.query)
+      conn = Plug.Test.conn(method, target, body)
+      conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
+      Kafun.Router.call(conn, Kafun.Router.init([]))
+    end
+
+    defp url_for(bucket, key), do: "http://www.example.com/#{bucket}/#{key}"
+
+    test "a presigned PUT uploads without any credential in the request" do
+      url =
+        SigV4.presign(:put, url_for("photos", "generated.png"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret",
+          expires_in: 900
+        )
+
+      conn = presigned_router_call(:put, url)
+      assert conn.status == 200
+
+      # And the object is really there.
+      assert {:ok, %{size: 0}} = Index.get("photos", "generated.png")
+    end
+
+    test "a presigned GET reads back without a credential" do
+      # Put it there through a presigned PUT, so the whole round trip runs
+      # without a credential ever reaching the request headers.
+      put_url =
+        SigV4.presign(:put, url_for("photos", "readme.txt"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret"
+        )
+
+      assert presigned_router_call(:put, put_url, "presigned body").status == 200
+
+      url =
+        SigV4.presign(:get, url_for("photos", "readme.txt"),
+          access_key: "READER",
+          secret_key: "reader-secret",
+          expires_in: 900
+        )
+
+      conn = presigned_router_call(:get, url)
+      assert conn.status == 200
+      assert conn.resp_body == "presigned body"
+    end
+
+    test "the grant is still enforced — a read-only key cannot presign an upload" do
+      url =
+        SigV4.presign(:put, url_for("photos", "nope.png"),
+          access_key: "READER",
+          secret_key: "reader-secret"
+        )
+
+      conn = presigned_router_call(:put, url)
+      assert conn.status == 403
+      assert conn.resp_body =~ "AccessDenied"
+    end
+
+    test "a valid signature on a bucket the key has no grant for is refused" do
+      url =
+        SigV4.presign(:get, url_for("locked", "x.png"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret"
+        )
+
+      conn = presigned_router_call(:get, url)
+      assert conn.status == 403
+      assert conn.resp_body =~ "AccessDenied"
+    end
+
+    test "an expired URL is refused with a distinguishable message" do
+      url =
+        SigV4.presign(:get, url_for("photos", "readme.txt"),
+          access_key: "READER",
+          secret_key: "reader-secret",
+          expires_in: 60,
+          now: DateTime.add(DateTime.utc_now(), -3600, :second)
+        )
+
+      conn = presigned_router_call(:get, url)
+      assert conn.status == 403
+      assert conn.resp_body =~ "expired"
+    end
+
+    test "a tampered signature is refused" do
+      url =
+        SigV4.presign(:get, url_for("photos", "readme.txt"),
+          access_key: "READER",
+          secret_key: "reader-secret"
+        )
+
+      # Swap the signature wholesale rather than flipping a character: a
+      # "flip the first char to f" mutation is a no-op whenever the signature
+      # already starts with f, and this test would then assert nothing.
+      sig = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      tampered = String.replace(url, sig["X-Amz-Signature"], String.duplicate("a", 64))
+      refute tampered == url
+
+      conn = presigned_router_call(:get, tampered)
+      assert conn.status == 403
+      assert conn.resp_body =~ "SignatureDoesNotMatch"
     end
   end
 
