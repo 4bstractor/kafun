@@ -168,6 +168,49 @@ only way to revoke a link before it expires. Keeping it separate means
 changing your admin login does not invalidate every link you have handed
 out, and killing a leaked link does not lock you out of the dashboard.
 
+## 1d. Retire the KAFUN_KEYS bootstrap keys
+
+Keys listed in `KAFUN_KEYS` are created on first boot with an **empty
+secret**, and kafun skips SigV4 signature verification for any key whose
+secret is empty. That is deliberate — it is what lets a deployment
+migrate onto kafun without reconfiguring every client on the same day —
+but it has a consequence worth stating plainly:
+
+> For an empty-secret key, the access key **id is the entire
+> credential**. Anyone who learns the id has whatever that key is
+> granted, and the bootstrap grants it `* : admin`.
+
+An access key id is not treated as a secret by anything: it appears in
+client config, in URLs, in logs, in error messages, and in documentation
+examples. So until these keys are retired, treat the id as if it were a
+password — and do not assume it has stayed private.
+
+Retire them as soon as the clients using them can be reconfigured:
+
+```sh
+# 1. Which bootstrap keys still exist, and are they still in use?
+sqlite3 -readonly /sanzu/objects/index.db \
+  "SELECT id, COALESCE(datetime(last_used_at,'unixepoch'),'never'), description
+   FROM access_keys WHERE secret = '' AND status = 'active';"
+```
+
+Then, per key, either:
+
+- **Give it a real secret** — `/keys` → Rotate secret. Signature
+  verification switches on immediately, so every client using that key
+  must be given the new secret at the same time or it starts failing.
+- **Or replace it** — generate a new key with the grants that client
+  actually needs (rarely `* : admin`), move the client to it, confirm
+  from `last_used_at` that the old one has gone quiet, then revoke.
+
+The second is better where you can afford the coordination: it also
+sheds the over-broad grant, and a key that has gone quiet is safe to
+revoke in a way that a key you *believe* is unused is not.
+
+Once no empty-secret keys remain, the verification bypass in
+`Kafun.Auth`/`SigV4.verify` can be deleted outright and every request
+has to carry a real signature.
+
 ## 2. NPM upstream
 
 Point `objects.harvelab.com` at `yomi:8333`. (Same upstream the seaweed
