@@ -53,14 +53,37 @@ kafun bootstrap: ensuring 10 bucket(s)
 Smoke-test from the host:
 
 ```sh
-KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2)
-AUTH="AWS4-HMAC-SHA256 Credential=$KEY/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
 curl -sS http://localhost:8333/healthz
-curl -sS -I -H "Authorization: $AUTH" http://localhost:8333/wallpapers   # 200 if bootstrap worked
-curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:8334/buckets
+
+# Authenticated read. Three details matter, and getting any of them wrong
+# makes this pass without proving anything:
+#
+#   * `x-amz-date` must be present. Without it the credential cannot be
+#     extracted at all, the request falls through to the anonymous path,
+#     and you are testing nothing.
+#   * KAFUN_KEYS is comma-separated — take one entry, not the whole list.
+#   * Point it at a bucket that is NOT public-read. Anonymous reads
+#     succeed on a public bucket, so a public one cannot fail this check.
+KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2 | cut -d, -f1)
+DATE=$(date -u +%Y%m%d)
+AUTH="AWS4-HMAC-SHA256 Credential=$KEY/$DATE/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
+curl -sS -o /dev/null -w 'authed list: %{http_code}\n' \
+  -H "Authorization: $AUTH" -H "x-amz-date: $(date -u +%Y%m%dT%H%M%SZ)" \
+  "http://localhost:8333/<a-private-bucket>?list-type=2&max-keys=1"
+#   200 = the key is recognised and its grants work
+#   403 = it is not (or you are hitting the anonymous path anyway)
+
+curl -sS -o /dev/null -w 'admin: %{http_code}\n' http://localhost:8334/buckets
 #   200 = admin UI is OPEN (no credential configured yet — see §1b)
 #   302 = admin UI requires a login, as it should
 ```
+
+The bogus `Signature=00` above only works because `KAFUN_KEYS` keys are
+bootstrapped with an empty secret and skip signature verification — see
+§1d, which is about why you do not want to leave them that way. Once a
+key has a real secret this check must use a properly signed request:
+`aws s3api list-objects-v2 --endpoint-url ...`, or `mix kafun.migrate`
+against the deployment.
 
 ## 1b. Admin UI login
 
