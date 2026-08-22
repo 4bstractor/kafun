@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-08-22
+
+**Upgrading:** if any of your access keys has an empty secret, it stops
+working. Give it a real secret on `/keys`, or replace it, *before*
+deploying this — `SELECT id FROM access_keys WHERE secret = '' AND
+status = 'active'` tells you whether that applies. `KAFUN_KEYS` also
+changes format; bare ids in it are now refused at startup with an error
+naming them, and are safe to remove entirely once the keys exist in the
+index, since boot never re-applies the variable to an id already there.
+
 ### Removed
 
 - **The empty-secret verification bypass.** An access key with no secret
