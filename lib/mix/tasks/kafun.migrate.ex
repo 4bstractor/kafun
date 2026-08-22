@@ -6,12 +6,18 @@ defmodule Mix.Tasks.Kafun.Migrate do
   ## Usage
 
       mix kafun.migrate \\
-        --src https://seaweed.harvelab.com \\
-        --src-key BYQ9GQ79ZW0A9XBBWQRL \\
-        --src-secret rmqrkge90UwNfY4jezN9a9RpNhA24l7pYxA8ZTeNNu \\
+        --src https://s3.example.com \\
+        --src-key <source access key> \\
+        --src-secret <source secret key> \\
         --dst http://localhost:8333 \\
         --dst-key <kafun access key> \\
-        --bucket imouto
+        --dst-secret <kafun secret key> \\
+        --bucket my-bucket
+
+  Both secrets are passed on the command line, which means they land in
+  your shell history and are visible in `ps` for the life of the run. Use
+  a throwaway or short-lived credential where you can, and clear the
+  history entry afterwards.
 
   Common flags:
 
@@ -20,7 +26,7 @@ defmodule Mix.Tasks.Kafun.Migrate do
     --src-secret SECRET       Source secret key
     --dst URL                 Destination endpoint (default http://localhost:8333)
     --dst-key KEY             Destination access key (default same as --src-key)
-    --dst-secret SECRET       Destination secret (kafun ignores this; default empty)
+    --dst-secret SECRET       Destination secret key (default empty)
     --bucket NAME             Migrate just this bucket (omit for all source buckets)
     --concurrency N           Parallel object copies (default 8)
     --dry-run                 Report what would copy; don't write

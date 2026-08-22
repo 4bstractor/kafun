@@ -8,7 +8,7 @@ Production deployment runbook for kafun on yomi (Void Linux, Docker).
 |------|-------|---------|
 | `/srv/kafun/docker-compose.yml` | (you choose) | Compose file. Builds + runs the container. |
 | `/srv/kafun/kafun.env` | (you choose) | Env vars — secrets live here, mode 640. |
-| `/srv/kafun/src/` | (you choose) | Source tree. `compose build` reads from here. Update via `rsync` from your dev box. |
+| `/srv/kafun/src/` | (you choose) | Vestigial. Source tree from the pre-v0.2.1 build-on-the-box deployment; nothing reads it since releases became published images (§3). |
 | `/sanzu/objects/` | (you choose) | ZFS dataset, blob storage + SQLite index. Bind-mounted to `/data` in the container. |
 | `/backup/kafun/` | (you choose) | Backup destination for the non-ZFS path (§4). Not needed when ZFS snapshots are the backup. |
 
@@ -53,14 +53,37 @@ kafun bootstrap: ensuring 10 bucket(s)
 Smoke-test from the host:
 
 ```sh
-KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2)
-AUTH="AWS4-HMAC-SHA256 Credential=$KEY/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
 curl -sS http://localhost:8333/healthz
-curl -sS -I -H "Authorization: $AUTH" http://localhost:8333/wallpapers   # 200 if bootstrap worked
-curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:8334/buckets
+
+# Authenticated read. Three details matter, and getting any of them wrong
+# makes this pass without proving anything:
+#
+#   * `x-amz-date` must be present. Without it the credential cannot be
+#     extracted at all, the request falls through to the anonymous path,
+#     and you are testing nothing.
+#   * KAFUN_KEYS is comma-separated — take one entry, not the whole list.
+#   * Point it at a bucket that is NOT public-read. Anonymous reads
+#     succeed on a public bucket, so a public one cannot fail this check.
+KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2 | cut -d, -f1)
+DATE=$(date -u +%Y%m%d)
+AUTH="AWS4-HMAC-SHA256 Credential=$KEY/$DATE/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
+curl -sS -o /dev/null -w 'authed list: %{http_code}\n' \
+  -H "Authorization: $AUTH" -H "x-amz-date: $(date -u +%Y%m%dT%H%M%SZ)" \
+  "http://localhost:8333/<a-private-bucket>?list-type=2&max-keys=1"
+#   200 = the key is recognised and its grants work
+#   403 = it is not (or you are hitting the anonymous path anyway)
+
+curl -sS -o /dev/null -w 'admin: %{http_code}\n' http://localhost:8334/buckets
 #   200 = admin UI is OPEN (no credential configured yet — see §1b)
 #   302 = admin UI requires a login, as it should
 ```
+
+The bogus `Signature=00` above only works because `KAFUN_KEYS` keys are
+bootstrapped with an empty secret and skip signature verification — see
+§1d, which is about why you do not want to leave them that way. Once a
+key has a real secret this check must use a properly signed request:
+`aws s3api list-objects-v2 --endpoint-url ...`, or `mix kafun.migrate`
+against the deployment.
 
 ## 1b. Admin UI login
 
@@ -115,6 +138,79 @@ sqlite3 /sanzu/objects/index.db "DELETE FROM admin_users; UPDATE access_keys SET
 # …then unset KAFUN_ADMIN_PASSWORD in the env file if it is set.
 ```
 
+## 1c. A key that can sign preview links
+
+The admin UI renders image previews and share links as presigned URLs,
+which means it needs an access key it can sign them *with*: active, a
+real (non-empty) secret, and a grant on the bucket being viewed. If no
+such key exists, previews on private buckets will not render and the
+share button reports that it has nothing to sign with.
+
+Two things commonly leave a deployment without one:
+
+- **`KAFUN_KEYS` bootstrap keys have empty secrets.** They may hold a
+  global admin grant and still be unusable here — there is no secret to
+  sign with. (They are also the last credentials that skip signature
+  verification; retiring them is worth doing for its own sake.)
+- **An `admin_ui`-flagged key is not automatically granted anything.**
+  The flag controls dashboard login, not bucket access.
+
+Public-read buckets need no key, since their plain URL already works.
+
+Give it a key of its own rather than reusing the one you log in with:
+
+```
+/keys → Generate ("admin UI link signing") → grant it read on *
+```
+
+Share links name the key that signed them, and rotating that key is the
+only way to revoke a link before it expires. Keeping it separate means
+changing your admin login does not invalidate every link you have handed
+out, and killing a leaked link does not lock you out of the dashboard.
+
+## 1d. Retire the KAFUN_KEYS bootstrap keys
+
+Keys listed in `KAFUN_KEYS` are created on first boot with an **empty
+secret**, and kafun skips SigV4 signature verification for any key whose
+secret is empty. That is deliberate — it is what lets a deployment
+migrate onto kafun without reconfiguring every client on the same day —
+but it has a consequence worth stating plainly:
+
+> For an empty-secret key, the access key **id is the entire
+> credential**. Anyone who learns the id has whatever that key is
+> granted, and the bootstrap grants it `* : admin`.
+
+An access key id is not treated as a secret by anything: it appears in
+client config, in URLs, in logs, in error messages, and in documentation
+examples. So until these keys are retired, treat the id as if it were a
+password — and do not assume it has stayed private.
+
+Retire them as soon as the clients using them can be reconfigured:
+
+```sh
+# 1. Which bootstrap keys still exist, and are they still in use?
+sqlite3 -readonly /sanzu/objects/index.db \
+  "SELECT id, COALESCE(datetime(last_used_at,'unixepoch'),'never'), description
+   FROM access_keys WHERE secret = '' AND status = 'active';"
+```
+
+Then, per key, either:
+
+- **Give it a real secret** — `/keys` → Rotate secret. Signature
+  verification switches on immediately, so every client using that key
+  must be given the new secret at the same time or it starts failing.
+- **Or replace it** — generate a new key with the grants that client
+  actually needs (rarely `* : admin`), move the client to it, confirm
+  from `last_used_at` that the old one has gone quiet, then revoke.
+
+The second is better where you can afford the coordination: it also
+sheds the over-broad grant, and a key that has gone quiet is safe to
+revoke in a way that a key you *believe* is unused is not.
+
+Once no empty-secret keys remain, the verification bypass in
+`Kafun.Auth`/`SigV4.verify` can be deleted outright and every request
+has to carry a real signature.
+
 ## 2. NPM upstream
 
 Point `objects.harvelab.com` at `yomi:8333`. (Same upstream the seaweed
@@ -127,18 +223,35 @@ LAN-only and skip an NPM entry.
 
 ### Code changes
 
-```sh
-# From your dev checkout, push fresh source:
-rsync -avz --delete \
-  --exclude='_build/' --exclude='deps/' --exclude='.git/' \
-  --exclude='.elixir_ls/' --exclude='.lexical/' --exclude='.iex.exs.local' \
-  ./ naka@yomi:/srv/kafun/src/
+Releases are published as images by CI, so an update is a tag bump — yomi
+does not build anything. Pushing a `v*` tag to both remotes publishes
+`artifacts.harvelab.com/harvelab/kafun:<version>` from Gitea Actions and
+`ghcr.io/4bstractor/kafun:<version>` from GitHub Actions.
 
-# On yomi:
+```sh
+# 1. On your dev box: cut the release and push the tag to both remotes.
+#    (The version in mix.exs and a CHANGELOG entry go in first.)
+git push origin vX.Y.Z && git push github vX.Y.Z
+
+# 2. Wait for the Gitea Actions run to finish, then confirm the image
+#    exists before touching the running deployment:
+docker manifest inspect artifacts.harvelab.com/harvelab/kafun:vX.Y.Z >/dev/null \
+  && echo published
+
+# 3. On yomi: point the compose file at the new tag and replace.
 cd /srv/kafun
-docker compose build         # rebuild image
-docker compose up -d         # rolling-style replace
+cp docker-compose.yml docker-compose.yml.bak-$(grep -oP 'kafun:\Kv[\d.]+' docker-compose.yml)
+sed -i 's|kafun:vOLD|kafun:vX.Y.Z|' docker-compose.yml
+docker compose pull
+docker compose up -d
 ```
+
+The tag is pinned in `docker-compose.yml` on purpose — `:latest` would
+make "what is actually running" depend on when the last pull happened,
+which is the thing you most want to know during an incident.
+
+`/srv/kafun/src/` is a leftover from the pre-v0.2.1 deployment, when the
+image was built on the box from rsynced source. Nothing reads it now.
 
 ### Env-only changes
 
@@ -254,20 +367,18 @@ docker compose start kafun
 
 ## 5. Rollback
 
-If a release is bad:
+If a release is bad, roll the tag back. Every published version stays in
+the registry, so this is the same operation as an update pointed
+backwards — no rebuild, and no dev box involved:
 
 ```sh
 cd /srv/kafun
-docker compose down
-
-# Either: re-checkout the prior source on the dev box and rsync it back over,
-# or, if you tag images with a build SHA, re-tag the previous one and
-# `compose up -d`. The simplest homelab flow is the first.
-
-rsync ... # previous source onto /srv/kafun/src/
-docker compose build
+sed -i 's|kafun:vBAD|kafun:vPREVIOUS|' docker-compose.yml
 docker compose up -d
 ```
+
+If you kept the `docker-compose.yml.bak-vPREVIOUS` that §3 writes, moving
+it back into place is the same thing and needs no editing under pressure.
 
 The blob tree and SQLite index live outside the container on
 `/sanzu/objects/`, so rolling back the image never loses data. If a
