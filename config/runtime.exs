@@ -77,13 +77,6 @@ admin_secret =
       raise "KAFUN_ADMIN_SECRET must be at least 64 bytes when set"
   end
 
-if config_env() == :prod and System.get_env("KAFUN_KEYS", "") == "" do
-  IO.warn(
-    "KAFUN_KEYS is empty — running with auth disabled in production. " <>
-      "OK for trusted-LAN setups (the design point), but make sure that's intentional."
-  )
-end
-
 {:ok, admin_ip} =
   System.get_env("KAFUN_ADMIN_HOST", "0.0.0.0")
   |> String.to_charlist()

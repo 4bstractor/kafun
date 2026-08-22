@@ -37,6 +37,7 @@ defmodule Kafun.Application do
     result = Supervisor.start_link(children, strategy: :one_for_one, name: Kafun.Supervisor)
 
     if Application.get_env(:kafun, :start_children?, true) do
+      warn_if_auth_disabled()
       bootstrap_buckets()
       bootstrap_env_keys()
       Kafun.Admin.Accounts.bootstrap_from_env()
@@ -44,6 +45,21 @@ defmodule Kafun.Application do
     end
 
     result
+  end
+
+  # `KAFUN_AUTH_DISABLED=true` makes the S3 surface accept every request
+  # without checking anything. It is a recovery valve — locked out of the
+  # admin UI, a rotation gone wrong — and the failure mode is leaving it on
+  # afterwards, because nothing about a working deployment looks different.
+  # So say so on every boot, in the log the operator actually reads.
+  defp warn_if_auth_disabled do
+    if Kafun.Auth.auth_disabled?() do
+      Logger.warning(
+        "kafun: KAFUN_AUTH_DISABLED is set — the S3 surface is accepting EVERY request " <>
+          "unauthenticated, ignoring access keys, grants and public-read settings. " <>
+          "This is a recovery switch; unset it when you are done."
+      )
+    end
   end
 
   # When KAFUN_MASTER_KEY is set, sweep any plaintext secrets into the
