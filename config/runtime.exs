@@ -10,10 +10,15 @@ root =
   System.get_env("KAFUN_ROOT") || default_root ||
     raise "KAFUN_ROOT must be set in prod"
 
-allowed_keys =
+# `KAFUN_KEYS` is a comma-separated list of `id:secret` pairs used to seed
+# access keys on a fresh deployment. Entries are kept as raw strings here —
+# `Kafun.Application` parses them, so a malformed entry produces a startup
+# log line naming it rather than an exception out of config.
+bootstrap_keys =
   System.get_env("KAFUN_KEYS", "")
   |> String.split(",", trim: true)
-  |> MapSet.new()
+  |> Enum.map(&String.trim/1)
+  |> Enum.reject(&(&1 == ""))
 
 bootstrap_buckets =
   System.get_env("KAFUN_BOOTSTRAP_BUCKETS", "")
@@ -26,7 +31,7 @@ config :kafun,
   db_path: System.get_env("KAFUN_DB") || Path.join(root, "index.db"),
   host: System.get_env("KAFUN_HOST", "0.0.0.0"),
   port: System.get_env("KAFUN_PORT", "8333") |> String.to_integer(),
-  allowed_keys: allowed_keys,
+  bootstrap_keys: bootstrap_keys,
   bootstrap_buckets: bootstrap_buckets,
   gc_interval_ms: System.get_env("KAFUN_GC_INTERVAL_SEC", "3600") |> String.to_integer() |> Kernel.*(1000),
   gc_abandon_after_seconds: System.get_env("KAFUN_GC_ABANDON_AFTER_SEC", "86400") |> String.to_integer(),

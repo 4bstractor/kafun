@@ -64,38 +64,62 @@ defmodule Kafun.Application do
     end
   end
 
-  # Migrate KAFUN_KEYS env entries into the access_keys table on first boot
-  # (idempotent on subsequent boots). Each env key gets:
+  # Seed access keys from `KAFUN_KEYS` on first boot, so a fresh deployment
+  # has a working S3 credential without anyone opening the admin UI.
+  # Idempotent: an id already in the table is left completely alone, because
+  # the operator may since have rotated its secret or narrowed its grants.
   #
-  #   * a row in access_keys with empty secret (legacy unverified mode)
-  #   * a global admin grant (`bucket_grants(<key>, "*", "admin")`)
-  #
-  # That preserves pre-ACL behavior — env keys keep skipping signature
-  # verification and have full access. Operators can rotate to a real
-  # secret via the admin UI to opt into SigV4 verification, or revoke
-  # the env-bootstrapped key entirely once new keys are in place.
-  defp bootstrap_env_keys do
-    keys = Application.fetch_env!(:kafun, :allowed_keys)
+  # Entries are `id:secret`. A bare id is refused — it used to create a key
+  # with an empty secret, which skipped signature verification entirely and
+  # therefore made the id itself the credential. That bypass is gone (see
+  # `Kafun.Auth`), so a bare id would now produce a key that cannot
+  # authenticate at all; failing loudly at boot beats handing the operator a
+  # credential that silently 403s.
+  @doc false
+  # Public only so it can be exercised directly in tests; `start/2` is the
+  # sole production caller.
+  def bootstrap_env_keys do
+    entries = Application.get_env(:kafun, :bootstrap_keys, [])
 
-    case MapSet.size(keys) do
-      0 ->
-        :ok
+    {valid, invalid} =
+      entries
+      |> Enum.map(&String.trim/1)
+      # Blank entries come from a trailing comma, which is a typo rather than
+      # a malformed credential. Nothing to report.
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.map(&parse_bootstrap_key/1)
+      |> Enum.split_with(&match?({:ok, _, _}, &1))
 
-      n ->
-        Logger.info("kafun bootstrap: ensuring #{n} env-key access record(s)")
+    Enum.each(invalid, fn {:error, entry} ->
+      Logger.error(
+        "kafun bootstrap: ignoring malformed KAFUN_KEYS entry #{inspect(entry)} — " <>
+          "expected `id:secret`. A bare access key id is no longer accepted; " <>
+          "it would create a key with no secret, which cannot authenticate."
+      )
+    end)
 
-        Enum.each(keys, fn key_id ->
-          case Kafun.Index.get_access_key(key_id) do
-            :not_found ->
-              :ok = Kafun.Index.create_access_key(key_id, "", "env-bootstrap (KAFUN_KEYS)")
-              :ok = Kafun.Index.upsert_grant(key_id, "*", :admin)
+    if valid != [] do
+      Logger.info("kafun bootstrap: ensuring #{length(valid)} env-key access record(s)")
 
-            {:ok, _} ->
-              # Already in DB — leave alone. Operator may have rotated the
-              # secret; we don't want to clobber their grants either.
-              :ok
-          end
-        end)
+      Enum.each(valid, fn {:ok, id, secret} ->
+        case Kafun.Index.get_access_key(id) do
+          :not_found ->
+            :ok = Kafun.Index.create_access_key(id, secret, "env-bootstrap (KAFUN_KEYS)")
+            :ok = Kafun.Index.upsert_grant(id, "*", :admin)
+
+          {:ok, _} ->
+            :ok
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  defp parse_bootstrap_key(entry) do
+    case String.split(entry, ":", parts: 2) do
+      [id, secret] when id != "" and secret != "" -> {:ok, id, secret}
+      _ -> {:error, entry}
     end
   end
 

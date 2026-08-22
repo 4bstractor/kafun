@@ -936,7 +936,7 @@ defmodule KafunTest do
       File.mkdir_p!(tmp)
       db = Path.join(tmp, "index.db")
       Application.put_env(:kafun, :root, tmp)
-      Application.put_env(:kafun, :allowed_keys, MapSet.new([]))
+      Application.put_env(:kafun, :bootstrap_keys, [])
       start_supervised!({Index, db_path: db})
 
       # Two Bandit instances on auto-allocated ports both serve Kafun.Router.
@@ -1863,6 +1863,92 @@ defmodule KafunTest do
     test "preview_url falls back to the bare URL rather than failing" do
       assert Signing.preview_url("photos", "a.png") ==
                "https://kafun.example.com/photos/a.png"
+    end
+  end
+
+  describe "KAFUN_KEYS bootstrap" do
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-bootstrap-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      previous = Application.get_env(:kafun, :bootstrap_keys, [])
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :bootstrap_keys, previous)
+        File.rm_rf!(tmp)
+      end)
+
+      :ok
+    end
+
+    defp bootstrap(entries) do
+      Application.put_env(:kafun, :bootstrap_keys, entries)
+      Kafun.Application.bootstrap_env_keys()
+    end
+
+    test "an id:secret entry creates a usable key with a global admin grant" do
+      bootstrap(["AKIABOOTSTRAP0000001:s3cr3t-value"])
+
+      assert {:ok, %{secret: "s3cr3t-value", status: :active}} =
+               Index.get_access_key("AKIABOOTSTRAP0000001")
+
+      assert Index.effective_grant("AKIABOOTSTRAP0000001", "anything") == :admin
+    end
+
+    test "a bare id is refused rather than creating a key that cannot authenticate" do
+      bootstrap(["AKIABAREIDNOSECRET00"])
+
+      assert :not_found = Index.get_access_key("AKIABAREIDNOSECRET00")
+    end
+
+    test "an entry with an empty secret is refused too" do
+      bootstrap(["AKIAEMPTYSECRET00000:"])
+
+      assert :not_found = Index.get_access_key("AKIAEMPTYSECRET00000")
+    end
+
+    test "a secret containing a colon survives — only the first is a separator" do
+      bootstrap(["AKIACOLONSECRET00000:aa:bb:cc"])
+
+      assert {:ok, %{secret: "aa:bb:cc"}} = Index.get_access_key("AKIACOLONSECRET00000")
+    end
+
+    test "an existing key is left alone — a rotated secret is not clobbered" do
+      :ok = Index.create_access_key("AKIAEXISTING00000001", "rotated-secret", "set by operator")
+      :ok = Index.upsert_grant("AKIAEXISTING00000001", "just-one-bucket", :read)
+
+      bootstrap(["AKIAEXISTING00000001:the-env-value"])
+
+      assert {:ok, %{secret: "rotated-secret"}} = Index.get_access_key("AKIAEXISTING00000001")
+      # And the narrower grant survives — bootstrap must not re-widen it.
+      assert Index.effective_grant("AKIAEXISTING00000001", "other-bucket") == :none
+    end
+
+    test "a revoked key stays revoked across a boot" do
+      :ok = Index.create_access_key("AKIAREVOKED000000001", "s", "")
+      :ok = Index.revoke_access_key("AKIAREVOKED000000001")
+
+      bootstrap(["AKIAREVOKED000000001:the-env-value"])
+
+      assert {:ok, %{status: :revoked}} = Index.get_access_key("AKIAREVOKED000000001")
+    end
+
+    test "one malformed entry does not stop the valid ones" do
+      bootstrap(["bare-id", "AKIAGOOD000000000001:good-secret"])
+
+      assert {:ok, _} = Index.get_access_key("AKIAGOOD000000000001")
+      assert :not_found = Index.get_access_key("bare-id")
+    end
+
+    test "a blank entry from a trailing comma is ignored quietly" do
+      assert :ok = bootstrap(["", "  "])
+      assert Index.list_access_keys() == []
+    end
+
+    test "no entries is a no-op" do
+      assert :ok = bootstrap([])
+      assert Index.list_access_keys() == []
     end
   end
 
