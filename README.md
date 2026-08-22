@@ -48,7 +48,7 @@ compose file:
 ```sh
 echo "KAFUN_ADMIN_SECRET=$(openssl rand -hex 32)" >> .env
 echo "KAFUN_ADMIN_PASSWORD=change-me"             >> .env
-echo "KAFUN_KEYS=AKIAEXAMPLEKEY"                  >> .env
+echo "KAFUN_KEYS=AKIAEXAMPLEKEY:$(openssl rand -base64 30 | tr -d =/+ | cut -c1-40)" >> .env
 ```
 
 ```yaml
@@ -79,9 +79,8 @@ Sanity check it's alive:
 curl http://localhost:8333/healthz
 ```
 
-Then point boto3 / aws-cli at `http://localhost:8333` with your access
-key from `KAFUN_KEYS` (any secret works for bootstrap keys; rotate in
-the admin UI to opt into real SigV4 verification). Real production
+Then point boto3 / aws-cli at `http://localhost:8333` with the
+`id:secret` pair from `KAFUN_KEYS`. Real production
 deployment notes — NPM upstream, env hardening, day-2 ops — live in
 [DEPLOY.md](./DEPLOY.md).
 
@@ -133,10 +132,10 @@ A grant on the sentinel bucket `*` applies globally. Anonymous requests
 are allowed only when the action is read AND the bucket has
 `public_read = true`.
 
-SigV4 signatures are verified for any key with a non-empty secret.
-Bootstrap keys from `KAFUN_KEYS` land with empty secrets and skip
-verification (back-compat for pre-ACL deployments) — rotate to a real
-secret in the admin UI to opt in.
+SigV4 signatures are verified for every request that carries a
+credential — there is no unverified mode. `KAFUN_KEYS` entries are
+`id:secret` pairs; a bare id is refused at startup rather than becoming a
+key that cannot authenticate.
 
 `KAFUN_AUTH_DISABLED=true` is a recovery-only escape hatch that
 short-circuits all gating to allow.
@@ -171,7 +170,7 @@ Losing the master key means re-generating secrets, not losing data.
 | `KAFUN_ADMIN_SECRET`                    | *(per-boot in dev)*      | Session signing key, **required in prod**. 64+ bytes. |
 | `KAFUN_ADMIN_ALLOWED_ORIGINS`           | *(empty)*                | Comma-separated CORS origins for the LiveView socket. Empty = no origin check. |
 | `KAFUN_PUBLIC_S3_URL`                   | *(falls back to host:port)* | Externally reachable URL of the S3 surface, used for admin UI image previews. |
-| `KAFUN_KEYS`                            | *(empty)*                | Bootstrap access keys. Each entry → access_keys row with empty secret + global admin grant. |
+| `KAFUN_KEYS`                            | *(empty)*                | Bootstrap access keys as `id:secret` pairs → access_keys row + global admin grant. Existing ids are left untouched. |
 | `KAFUN_BOOTSTRAP_BUCKETS`               | *(empty)*                | Comma-separated bucket names. Created on boot if absent. |
 | `KAFUN_MASTER_KEY`                      | *(empty = plaintext)*    | Encrypts access-key secrets at rest (AES-256-GCM). See Auth. |
 | `KAFUN_AUTH_DISABLED`                   | `false`                  | Recovery escape hatch. |

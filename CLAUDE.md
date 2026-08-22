@@ -36,7 +36,7 @@ Kafun is an S3-compatible blob service for the homelab. **Elixir / OTP 27 / Band
 ```
 mix deps.get
 mix test
-KAFUN_ROOT=/sanzu/objects KAFUN_KEYS=key1,key2 mix run --no-halt
+KAFUN_ROOT=/sanzu/objects KAFUN_KEYS=key1:secret1,key2:secret2 mix run --no-halt
 ```
 
 Single-test run: `mix test test/kafun_test.exs:LINE` or `mix test --only describe:"Index round-trip"`.
@@ -50,7 +50,7 @@ For prod deployment see `DEPLOY.md`. The release build is `MIX_ENV=prod mix rele
 | `KAFUN_ROOT`                  | `${tmp}/kafun` in dev  | Required in prod. Blob root + default DB location. |
 | `KAFUN_DB`                    | `<root>/index.db`      | SQLite metadata file. |
 | `KAFUN_HOST` / `KAFUN_PORT`   | `0.0.0.0` / `8333`     | |
-| `KAFUN_KEYS`                  | *(empty)*              | Comma-separated bootstrap access keys. On first boot, each entry lands in `access_keys` with empty secret + global `*` admin grant. Empty-secret keys skip SigV4 verification (legacy unverified mode), so existing deployments survive the upgrade. Operators can rotate to a real secret via the admin UI to opt in to verification. |
+| `KAFUN_KEYS`                  | *(empty)*              | Comma-separated `id:secret` pairs. On first boot each lands in `access_keys` with a global `*` admin grant. Only the first colon separates, so a secret may contain them. A **bare id is refused** with a startup error — it used to create an empty-secret key that skipped verification, which made the id itself the credential. Existing ids are left untouched: a rotated secret, a narrowed grant, or a revocation all survive a restart. |
 | `KAFUN_AUTH_DISABLED`         | `false`                | Operator escape hatch. `true` short-circuits `Auth.authorize/2` to `:ok`. `config/test.exs` sets this for unsigned-conn tests; flip in prod for recovery scenarios (locked out of admin, rotated cookie, etc.). |
 | `KAFUN_BOOTSTRAP_BUCKETS`     | *(empty)*              | Comma-separated bucket names. On boot, each gets `Index.ensure_bucket/1` + `mkdir_p`. Idempotent. |
 | `KAFUN_LOG_LEVEL`             | `info`                 | |
@@ -122,7 +122,9 @@ For prod deployment see `DEPLOY.md`. The release build is `MIX_ENV=prod mix rele
 
 `buckets.public_read` is a single-column boolean — the canonical public-read knob. The original spec considered `bucket_grants('*', bucket, 'read')` as the materialized form, but in practice nothing uses that form and the gate just checks the boolean. Simpler.
 
-**KAFUN_KEYS bootstrap (back-compat).** On `Kafun.Application.start/2`, after Index is up, every `KAFUN_KEYS` env entry is migrated into `access_keys` with empty secret + global admin grant. Idempotent — re-creating an existing id is a no-op. Empty-secret keys keep working (`SigV4.verify/2` returns `{:ok, :unverified, key_id}` for those), so existing deployments survive the access-control-lists deploy without any client-side change. Operators rotate via the admin UI's "Rotate secret" button to opt in to real signature verification.
+**KAFUN_KEYS bootstrap.** On `Kafun.Application.start/2`, after Index is up, every `KAFUN_KEYS` entry is parsed as `id:secret` and seeded into `access_keys` with a global `*` admin grant. Idempotent, and the idempotency is load-bearing now that entries carry secrets: an id already in the table is left *completely* alone, so a restart never reverts a rotated secret, re-widens a narrowed grant, or resurrects a revoked key. A malformed entry is logged as a startup error naming it and skipped — the rest still seed.
+
+**There is no unverified mode.** `SigV4.verify/2` has exactly one success case, `{:ok, key_id}`, and reaching it means the signature was checked. Keys with an empty secret used to be accepted without any check, which made the access key **id** the entire credential — and ids travel in client config, URLs, logs and doc examples on the assumption that they are useless alone. That assumption failed concretely: one such id was published in this repo's own migrate example and opened every bucket on prod (tame #750). The bypass, and the `:empty_secret` sentinel behind it, are gone; such a key is now refused as though absent, with a warning logged for the operator.
 
 **Streaming-signed payloads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`)** are deliberately rejected with 400 for verified keys — verifying them requires per-chunk signature checks during body read, which would complicate the streaming PUT path. Modern boto3 defaults to `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (which we accept) and aws-cli accepts a config flip. Reject is ~30 LOC; full implementation would be ~150.
 
@@ -168,7 +170,7 @@ The S3 surface and the admin UI remain separate auth concerns by design: an admi
 
 **Presigned URLs.** `SigV4.presign/3` mints them, `verify/2` checks them. The querystring form differs from the header form in three ways, all handled in `sigv4.ex`: credential material lives in `X-Amz-*` params instead of `Authorization`, `X-Amz-Signature` is excluded from the canonical query it signs, and the payload hash is the literal `UNSIGNED-PAYLOAD` rather than a body digest. On top of the signature there is an `X-Amz-Expires` window measured from `X-Amz-Date`, capped at 7 days (the S3 limit) with a 300 s backwards allowance for clock skew. Verified against real boto3-minted GET *and* PUT URLs.
 
-**This tightened an existing hole.** Before, *any* querystring bearing `X-Amz-Credential=<known key id>/...` was accepted unverified — naming a real key was enough to read its buckets. Now a key with a secret on file must present a full valid signature. Keys with an *empty* secret (the `KAFUN_KEYS` env-bootstrap ones) still fall through to `:unverified`, exactly as they do on the header path, so nothing that worked before breaks. Retiring those keys (tame #278) closes the last of it.
+**This tightened an existing hole.** Before, *any* querystring bearing `X-Amz-Credential=<known key id>/...` was accepted unverified — naming a real key was enough to read its buckets. Now every key must present a full valid signature. (v0.5.0 left empty-secret keys falling through to `:unverified` on both the header and querystring paths for compatibility; that exemption was removed once prod had no such keys left.)
 
 **Admin share links.** `Kafun.Admin.Signing` mints the presigned URLs the browser fetches for `<img>` previews and the per-object "Share link" button. Which key signs, in order: the signed-in identity's own key if it is an access key with a grant on the bucket; otherwise any active key with a real secret and a grant on that bucket, preferring one with a global `*` grant; otherwise no signature at all when the bucket is public-read or `KAFUN_AUTH_DISABLED` is set. Borrowing a key grants the operator nothing they did not already have through the UI — it just lets the browser do what the server would otherwise do for them. When nothing can sign, the UI says so rather than emitting a link that will 403. **The signature covers `Host`**, so `KAFUN_PUBLIC_S3_URL` must match what the browser actually requests — behind a proxy that rewrites `Host`, set it explicitly.
 
@@ -205,7 +207,7 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 Status as of v0.4.2 (2026-07-05): the original roadmap is done and live-verified on yomi. Public release Phase 1 shipped (v0.2.1–v0.2.2), the pre-publish polish branch merged and deployed (v0.3.0: Vault encryption at rest + admin-UI auth via access keys, both verified in prod), and the admin upload path grew unbounded batched uploads with a skipped-files report (v0.3.1–v0.4.2). Everything below is forward-looking. Near-term ops follow-ups are tracked as tame tasks (`project:kafun`); session history in tame entry 277.
 
 **Near-term (tame tasks):**
-- Rotate imouto's env-bootstrapped key (`KAFUN_KEYS`) to a real secret via the admin UI — the last empty-secret key in prod. Once done, sunset the `:empty_secret` SigV4 bypass in `Auth`/`SigV4.verify` (delete the branch, require real secrets everywhere). This now also closes the last unverified presigned-URL path — see "This tightened an existing hole" above.
+- ~~Rotate imouto's env-bootstrapped key and sunset the `:empty_secret` bypass~~ — **done 2026-08-22.** Both env keys dealt with (one rotated on both sides, one revoked), the bypass deleted, and `KAFUN_KEYS` now requires `id:secret`. Background in tame #278 / #750: the published example credential in `kafun.migrate.ex` turned out to be the live imouto secret, not a stale one.
 - Consumers that need to deposit objects without holding a key (tame #447, gohou image-gen) mint a presigned PUT from *their own* bucket key: `boto3.generate_presigned_url("put_object", …)` or `SigV4.presign/3`. No further kafun work needed for that path; what remains is documenting the mint→PUT flow for imouto/sms-bot/susie.
 - Backup deployment on yomi: prep a sibling ZFS pool as replication target, deploy sanoid (+ syncoid send/recv) per DEPLOY.md §4. Docs are ahead of the deployment.
 

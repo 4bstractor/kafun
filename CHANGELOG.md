@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The empty-secret verification bypass.** An access key with no secret
+  was previously accepted without checking its signature — which meant
+  that for such a key the access key *id* was the entire credential, and
+  ids are not handled like secrets by anything: they appear in client
+  config, URLs, logs, error messages and documentation examples. Such a
+  key is now refused as though it did not exist, with a warning logged
+  for the operator. `SigV4.verify/2`'s success case collapses from
+  `{:ok, :verified | :unverified, id}` to `{:ok, id}` — reaching it now
+  means the signature was checked.
+
+### Changed
+
+- **`KAFUN_KEYS` entries are now `id:secret` pairs.** A bare id is
+  refused with a startup error naming it, rather than creating a key that
+  cannot authenticate. Only the first colon separates, so secrets may
+  contain them. Ids already present are still left completely alone, so a
+  rotated secret, a narrowed grant or a revocation is never undone by a
+  restart.
+- The migrate task's usage example no longer prints a real access key and
+  secret.
+- `DEPLOY.md`: describes the actual deploy (bump the pinned image tag and
+  pull) instead of the pre-v0.2.1 rsync-and-build procedure; documents
+  the key the admin UI signs preview links with; fixes a §1 smoke test
+  that could not fail.
+
 ## [0.5.0] — 2026-08-21
 
 ### Added
