@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-08-22
+
+### Fixed
+
+- **Boot no longer claims auth is disabled when it isn't.** An empty
+  `KAFUN_KEYS` triggered a prod warning saying the S3 surface was
+  "running with auth disabled". That was true when `KAFUN_KEYS` was the
+  allow-list; since grants landed, the `access_keys` table is the source
+  of truth and `KAFUN_AUTH_DISABLED` is the switch that actually turns
+  the gate off. After 0.6.0 an empty value is the *correct* steady state
+  for any deployment past its first boot, so the warning fired on healthy
+  production deployments — and it used `IO.warn`, printing a stack trace
+  with it.
+
+### Added
+
+- **A boot warning for `KAFUN_AUTH_DISABLED=true`**, which really does
+  accept every S3 request unauthenticated and previously said nothing at
+  all. It is a recovery switch, used in exactly the circumstances where
+  it is likely to be forgotten, and a deployment running with it on is
+  otherwise indistinguishable from one running correctly. Logged through
+  Logger, so it follows `KAFUN_LOG_LEVEL` and lands with the other boot
+  lines.
+
 ## [0.6.0] — 2026-08-22
 
 **Upgrading:** if any of your access keys has an empty secret, it stops
