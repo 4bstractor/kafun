@@ -183,13 +183,12 @@ defmodule Kafun.Auth.SigV4 do
 
   @typedoc """
   Result of `verify/2`:
-    * `{:ok, :verified, key_id}` — signature checked and matches
-    * `{:ok, :unverified, key_id}` — recognized key but no secret on file (legacy
-       env-bootstrapped keys); request accepted, signature skipped
+    * `{:ok, key_id}` — signature checked and matches. There is no other
+      success case: every accepted request has had its signature verified.
     * `{:error, reason}` — auth failure
   """
   @type verify_result ::
-          {:ok, :verified | :unverified, String.t()}
+          {:ok, String.t()}
           | {:error,
              :no_credentials
              | :unknown_key
@@ -200,10 +199,11 @@ defmodule Kafun.Auth.SigV4 do
 
   @typedoc """
   Caller-supplied lookup. Returns the secret for the given access-key id, or
-  one of the sentinels: `:empty_secret` (legacy bootstrap key — skip
-  verification), `:revoked` (key exists but is revoked), `:not_found`.
+  one of the sentinels: `:revoked` (key exists but is revoked) or
+  `:not_found`. A key with no usable secret must report `:not_found` —
+  there is no "accept without checking" outcome.
   """
-  @type secret_lookup :: (String.t() -> {:ok, String.t()} | :empty_secret | :revoked | :not_found)
+  @type secret_lookup :: (String.t() -> {:ok, String.t()} | :revoked | :not_found)
 
   @spec verify(Plug.Conn.t(), secret_lookup()) :: verify_result()
   def verify(conn, secret_lookup) do
@@ -218,7 +218,6 @@ defmodule Kafun.Auth.SigV4 do
         case secret_lookup.(creds.access_key) do
           :not_found -> {:error, :unknown_key}
           :revoked -> {:error, :revoked_key}
-          :empty_secret -> {:ok, :unverified, creds.access_key}
           {:ok, secret} -> verify_header_signature(conn, creds, secret)
         end
     end
@@ -231,11 +230,6 @@ defmodule Kafun.Auth.SigV4 do
 
       :revoked ->
         {:error, :revoked_key}
-
-      # Legacy env-bootstrapped key with no secret on file — nothing to
-      # verify against, same bypass the header form grants it.
-      :empty_secret ->
-        {:ok, :unverified, creds.access_key}
 
       {:ok, secret} ->
         if creds.complete? do
@@ -281,7 +275,7 @@ defmodule Kafun.Auth.SigV4 do
           )
 
         if Plug.Crypto.secure_compare(expected, creds.signature) do
-          {:ok, :verified, creds.access_key}
+          {:ok, creds.access_key}
         else
           {:error, :invalid_signature}
         end
@@ -362,7 +356,7 @@ defmodule Kafun.Auth.SigV4 do
           )
 
         if Plug.Crypto.secure_compare(expected, creds.signature) do
-          {:ok, :verified, creds.access_key}
+          {:ok, creds.access_key}
         else
           {:error, :invalid_signature}
         end

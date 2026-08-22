@@ -106,7 +106,9 @@ defmodule KafunTest do
         case Map.fetch(known, id) do
           :error -> :not_found
           {:ok, :revoked} -> :revoked
-          {:ok, :empty} -> :empty_secret
+          # Mirrors Kafun.Auth.lookup_secret/1: a key with no secret is
+          # reported as absent, because there is nothing to verify against.
+          {:ok, :empty} -> :not_found
           {:ok, secret} when is_binary(secret) -> {:ok, secret}
         end
       end
@@ -117,7 +119,7 @@ defmodule KafunTest do
         access_key: "AKID0", secret_key: "supersecret"
       )
 
-      assert {:ok, :verified, "AKID0"} = SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
+      assert {:ok, "AKID0"} = SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
     end
 
     test "verify rejects when secret is wrong" do
@@ -155,13 +157,13 @@ defmodule KafunTest do
                SigV4.verify(conn, lookup(%{"AKID-DEAD" => :revoked}))
     end
 
-    test "verify returns :unverified for the legacy empty-secret bootstrap path" do
-      # Sign with any old secret — verify shouldn't even check it because
-      # the lookup returns :empty_secret.
-      conn = signed_conn(:get, "/b", "", "", access_key: "ENV-KEY", secret_key: "ignored")
+    test "a key with no secret cannot authenticate, however the request is signed" do
+      # This used to return {:ok, :unverified, "ENV-KEY"} — the signature was
+      # not checked, so knowing the key id was enough. There is no longer any
+      # success case that skips verification.
+      conn = signed_conn(:get, "/b", "", "", access_key: "ENV-KEY", secret_key: "anything")
 
-      assert {:ok, :unverified, "ENV-KEY"} =
-               SigV4.verify(conn, lookup(%{"ENV-KEY" => :empty}))
+      assert {:error, :unknown_key} = SigV4.verify(conn, lookup(%{"ENV-KEY" => :empty}))
     end
 
     test "verify returns :no_credentials when there's no auth header or querystring" do
@@ -183,17 +185,16 @@ defmodule KafunTest do
                SigV4.verify(streamed, lookup(%{"K" => "S"}))
     end
 
-    test "a bare X-Amz-Credential still authenticates an empty-secret key" do
-      # The pre-presign admin-UI preview form. There is no secret on file to
-      # check a signature against, so this stays the same bypass the header
-      # form grants those keys.
+    test "a bare X-Amz-Credential no longer authenticates anything" do
+      # The pre-presign admin-UI preview form. It survived the presign work
+      # only for empty-secret keys; with those gone it is dead in every case.
       conn =
         Plug.Test.conn(
           :get,
           "/wallpapers/foo.png?X-Amz-Credential=ENV-KEY/admin/us-east-1/s3/aws4_request"
         )
 
-      assert {:ok, :unverified, "ENV-KEY"} = SigV4.verify(conn, lookup(%{"ENV-KEY" => :empty}))
+      assert {:error, :unknown_key} = SigV4.verify(conn, lookup(%{"ENV-KEY" => :empty}))
     end
 
     test "a bare X-Amz-Credential is rejected for a key that has a secret" do
@@ -247,14 +248,14 @@ defmodule KafunTest do
     test "a freshly-presigned GET verifies" do
       conn = presigned_conn(:get, presign_url([]))
 
-      assert {:ok, :verified, "AKID0"} =
+      assert {:ok, "AKID0"} =
                SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
     end
 
     test "a presigned PUT verifies — the method is part of what is signed" do
       url = presign_url(method: :put)
 
-      assert {:ok, :verified, "AKID0"} =
+      assert {:ok, "AKID0"} =
                SigV4.verify(presigned_conn(:put, url), lookup(%{"AKID0" => "supersecret"}))
 
       # The same URL replayed as a GET must not verify: a URL minted for an
@@ -298,7 +299,7 @@ defmodule KafunTest do
       recent = DateTime.add(DateTime.utc_now(), -60, :second)
       conn = presigned_conn(:get, presign_url(now: recent, expires_in: 900))
 
-      assert {:ok, :verified, "AKID0"} =
+      assert {:ok, "AKID0"} =
                SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
     end
 
@@ -327,7 +328,7 @@ defmodule KafunTest do
       qs = url |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
       assert qs["response-content-type"] == "image/png"
 
-      assert {:ok, :verified, "AKID0"} =
+      assert {:ok, "AKID0"} =
                SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
 
       # Dropping the extra param breaks the signature — it was part of it.
@@ -341,7 +342,7 @@ defmodule KafunTest do
     test "keys with characters that need encoding round-trip" do
       url = presign_url(url: "http://www.example.com/wallpapers/a%20b/%E6%A1%9C.png")
 
-      assert {:ok, :verified, "AKID0"} =
+      assert {:ok, "AKID0"} =
                SigV4.verify(presigned_conn(:get, url), lookup(%{"AKID0" => "supersecret"}))
     end
 
@@ -509,12 +510,16 @@ defmodule KafunTest do
                Auth.authorize(conn, action: :write, bucket: "b")
     end
 
-    test "empty-secret legacy key with a grant → :ok (signature skipped)" do
-      :ok = Index.create_access_key("ENV-KEY", "", "env bootstrap")
+    test "an empty-secret key is refused no matter what grants it holds" do
+      # The legacy env-bootstrap shape. It used to authorize on the strength
+      # of the key id alone; a global admin grant now buys it nothing.
+      :ok = Index.create_access_key("ENV-KEY", "", "legacy env bootstrap")
       :ok = Index.upsert_grant("ENV-KEY", "*", :admin)
 
       conn = signed_conn_for(:get, "/anywhere", access_key: "ENV-KEY", secret_key: "anything")
-      assert :ok = Auth.authorize(conn, action: :read, bucket: "anywhere")
+
+      assert {:error, :unknown_key} =
+               Auth.authorize(conn, action: :read, bucket: "anywhere")
     end
 
     test "authorize_service :list_buckets allows anonymous and any key" do
@@ -729,12 +734,11 @@ defmodule KafunTest do
       refute conn.resp_body =~ "<Name>denied</Name>"
     end
 
-    test "env-bootstrapped key with empty secret and global admin works without sig verification" do
+    test "a key with an empty secret is refused even with a global admin grant" do
       :ok = Index.ensure_bucket("any")
-      :ok = Index.create_access_key("ENV_KEY", "", "env-bootstrap")
+      :ok = Index.create_access_key("ENV_KEY", "", "legacy env-bootstrap")
       :ok = Index.upsert_grant("ENV_KEY", "*", :admin)
 
-      # Sign with a bogus secret — verifier sees :empty_secret and skips check.
       conn =
         signed_router_conn(:get, "/any?list-type=2",
           access_key: "ENV_KEY",
@@ -742,7 +746,35 @@ defmodule KafunTest do
         )
         |> Kafun.Router.call(Kafun.Router.init([]))
 
+      assert conn.status == 403
+      assert conn.resp_body =~ "InvalidAccessKeyId"
+    end
+
+    test "the same key works once it is given a real secret" do
+      :ok = Index.ensure_bucket("any2")
+      :ok = Index.create_access_key("ROTATED", "", "legacy env-bootstrap")
+      :ok = Index.upsert_grant("ROTATED", "*", :admin)
+      :ok = Index.set_access_key_secret("ROTATED", "a-real-secret")
+
+      conn =
+        signed_router_conn(:get, "/any2?list-type=2",
+          access_key: "ROTATED",
+          secret_key: "a-real-secret"
+        )
+        |> Kafun.Router.call(Kafun.Router.init([]))
+
       assert conn.status == 200
+
+      # …and the old "any signature will do" behaviour is gone with it.
+      wrong =
+        signed_router_conn(:get, "/any2?list-type=2",
+          access_key: "ROTATED",
+          secret_key: "not-the-secret"
+        )
+        |> Kafun.Router.call(Kafun.Router.init([]))
+
+      assert wrong.status == 403
+      assert wrong.resp_body =~ "SignatureDoesNotMatch"
     end
 
     test "revoked key returns 403 InvalidAccessKeyId" do
@@ -1800,7 +1832,7 @@ defmodule KafunTest do
       conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
       conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
 
-      assert {:ok, :verified, "ROUND"} =
+      assert {:ok, "ROUND"} =
                SigV4.verify(conn, fn
                  "ROUND" -> {:ok, "round-secret"}
                  _ -> :not_found
@@ -1817,7 +1849,7 @@ defmodule KafunTest do
       conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
       conn = %{conn | req_headers: [{"host", uri.authority} | conn.req_headers]}
 
-      assert {:ok, :verified, "ROUND"} =
+      assert {:ok, "ROUND"} =
                SigV4.verify(conn, fn _ -> {:ok, "round-secret"} end)
     end
 

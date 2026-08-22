@@ -7,8 +7,8 @@ defmodule Kafun.Auth do
   1. Extract the SigV4 credentials from `Authorization` header (or `X-Amz-Credential`
      querystring for presigned URLs).
   2. Look up the access key in `Kafun.Index.access_keys`. If missing → `:unknown_key`;
-     if revoked → `:revoked_key`; if active with empty secret (legacy
-     env-bootstrap) → skip signature verification.
+     if revoked → `:revoked_key`; if it has no secret → also `:unknown_key`,
+     because there is nothing to verify a signature against.
   3. Verify the SigV4 signature using `Kafun.Auth.SigV4.verify/2`. Mismatch
      → `:invalid_signature`.
   4. Look up `Kafun.Index.effective_grant/2` for `(key_id, bucket)`. Returns
@@ -24,14 +24,22 @@ defmodule Kafun.Auth do
   path is used for the `*`-keyed `bucket_grants` row, but the
   `buckets.public_read` boolean is the canonical UI knob.
 
-  ## Backwards compatibility (env-bootstrapped keys)
+  ## Every authenticated request is verified
 
-  Keys created from `KAFUN_KEYS` on first boot land in the index with an
-  empty secret. SigV4 signatures aren't verified for these — they keep the
-  pre-ACL behavior so existing deployments survive the upgrade. Operators
-  can rotate to a real secret via the admin UI to opt into signature
-  verification.
+  There is no longer any path that accepts a signature without checking
+  it. Keys created from `KAFUN_KEYS` used to land with an empty secret and
+  skip verification entirely, which is a stronger statement than it looks:
+  for such a key the access key **id was the whole credential**, and ids
+  are not handled like secrets — they appear in client config, URLs, logs
+  and documentation examples.
+
+  That bypass is gone. A key with an empty secret can no longer
+  authenticate at all; it is refused as though it did not exist, with a
+  warning logged for the operator. `Kafun.Application` no longer creates
+  such keys — see `KAFUN_KEYS`, which now requires `id:secret` pairs.
   """
+
+  require Logger
 
   alias Kafun.Auth.SigV4
   alias Kafun.Index
@@ -67,7 +75,7 @@ defmodule Kafun.Auth do
       bucket = Keyword.fetch!(opts, :bucket)
 
       case SigV4.verify(conn, &lookup_secret/1) do
-        {:ok, _verified_or_unverified, key_id} ->
+        {:ok, key_id} ->
           check_grant(key_id, bucket, action)
 
         {:error, :no_credentials} ->
@@ -106,7 +114,7 @@ defmodule Kafun.Auth do
 
   defp authorize_service_real(conn, action) do
     case SigV4.verify(conn, &lookup_secret/1) do
-      {:ok, _, key_id} ->
+      {:ok, key_id} ->
         case action do
           :create_bucket ->
             if Index.effective_grant(key_id, "*") == :admin do
@@ -165,8 +173,19 @@ defmodule Kafun.Auth do
         :revoked
 
       {:ok, %{secret: ""}} ->
-        # Legacy env-bootstrapped key — skip signature verification.
-        :empty_secret
+        # A key with no secret cannot sign anything, so there is nothing to
+        # verify it against. It used to be accepted unchecked, which meant
+        # the key *id* was the whole credential — see the note below. Now it
+        # is simply unusable, reported as `:not_found` so the response says
+        # no more than it has to. The log line is for the operator, who
+        # otherwise sees a key that exists in the UI and is refused on the
+        # wire with no explanation.
+        Logger.warning(
+          "kafun auth: access key #{inspect(key_id)} has no secret and cannot authenticate; " <>
+            "rotate it on /keys or revoke it"
+        )
+
+        :not_found
 
       {:ok, %{secret: secret}} ->
         {:ok, secret}
