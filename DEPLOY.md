@@ -8,7 +8,7 @@ Production deployment runbook for kafun on yomi (Void Linux, Docker).
 |------|-------|---------|
 | `/srv/kafun/docker-compose.yml` | (you choose) | Compose file. Builds + runs the container. |
 | `/srv/kafun/kafun.env` | (you choose) | Env vars — secrets live here, mode 640. |
-| `/srv/kafun/src/` | (you choose) | Source tree. `compose build` reads from here. Update via `rsync` from your dev box. |
+| `/srv/kafun/src/` | (you choose) | Vestigial. Source tree from the pre-v0.2.1 build-on-the-box deployment; nothing reads it since releases became published images (§3). |
 | `/sanzu/objects/` | (you choose) | ZFS dataset, blob storage + SQLite index. Bind-mounted to `/data` in the container. |
 | `/backup/kafun/` | (you choose) | Backup destination for the non-ZFS path (§4). Not needed when ZFS snapshots are the backup. |
 
@@ -127,18 +127,35 @@ LAN-only and skip an NPM entry.
 
 ### Code changes
 
-```sh
-# From your dev checkout, push fresh source:
-rsync -avz --delete \
-  --exclude='_build/' --exclude='deps/' --exclude='.git/' \
-  --exclude='.elixir_ls/' --exclude='.lexical/' --exclude='.iex.exs.local' \
-  ./ naka@yomi:/srv/kafun/src/
+Releases are published as images by CI, so an update is a tag bump — yomi
+does not build anything. Pushing a `v*` tag to both remotes publishes
+`artifacts.harvelab.com/harvelab/kafun:<version>` from Gitea Actions and
+`ghcr.io/4bstractor/kafun:<version>` from GitHub Actions.
 
-# On yomi:
+```sh
+# 1. On your dev box: cut the release and push the tag to both remotes.
+#    (The version in mix.exs and a CHANGELOG entry go in first.)
+git push origin vX.Y.Z && git push github vX.Y.Z
+
+# 2. Wait for the Gitea Actions run to finish, then confirm the image
+#    exists before touching the running deployment:
+docker manifest inspect artifacts.harvelab.com/harvelab/kafun:vX.Y.Z >/dev/null \
+  && echo published
+
+# 3. On yomi: point the compose file at the new tag and replace.
 cd /srv/kafun
-docker compose build         # rebuild image
-docker compose up -d         # rolling-style replace
+cp docker-compose.yml docker-compose.yml.bak-$(grep -oP 'kafun:\Kv[\d.]+' docker-compose.yml)
+sed -i 's|kafun:vOLD|kafun:vX.Y.Z|' docker-compose.yml
+docker compose pull
+docker compose up -d
 ```
+
+The tag is pinned in `docker-compose.yml` on purpose — `:latest` would
+make "what is actually running" depend on when the last pull happened,
+which is the thing you most want to know during an incident.
+
+`/srv/kafun/src/` is a leftover from the pre-v0.2.1 deployment, when the
+image was built on the box from rsynced source. Nothing reads it now.
 
 ### Env-only changes
 
@@ -254,20 +271,18 @@ docker compose start kafun
 
 ## 5. Rollback
 
-If a release is bad:
+If a release is bad, roll the tag back. Every published version stays in
+the registry, so this is the same operation as an update pointed
+backwards — no rebuild, and no dev box involved:
 
 ```sh
 cd /srv/kafun
-docker compose down
-
-# Either: re-checkout the prior source on the dev box and rsync it back over,
-# or, if you tag images with a build SHA, re-tag the previous one and
-# `compose up -d`. The simplest homelab flow is the first.
-
-rsync ... # previous source onto /srv/kafun/src/
-docker compose build
+sed -i 's|kafun:vBAD|kafun:vPREVIOUS|' docker-compose.yml
 docker compose up -d
 ```
+
+If you kept the `docker-compose.yml.bak-vPREVIOUS` that §3 writes, moving
+it back into place is the same thing and needs no editing under pressure.
 
 The blob tree and SQLite index live outside the container on
 `/sanzu/objects/`, so rolling back the image never loses data. If a
