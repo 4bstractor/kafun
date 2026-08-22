@@ -115,6 +115,36 @@ sqlite3 /sanzu/objects/index.db "DELETE FROM admin_users; UPDATE access_keys SET
 # …then unset KAFUN_ADMIN_PASSWORD in the env file if it is set.
 ```
 
+## 1c. A key that can sign preview links
+
+The admin UI renders image previews and share links as presigned URLs,
+which means it needs an access key it can sign them *with*: active, a
+real (non-empty) secret, and a grant on the bucket being viewed. If no
+such key exists, previews on private buckets will not render and the
+share button reports that it has nothing to sign with.
+
+Two things commonly leave a deployment without one:
+
+- **`KAFUN_KEYS` bootstrap keys have empty secrets.** They may hold a
+  global admin grant and still be unusable here — there is no secret to
+  sign with. (They are also the last credentials that skip signature
+  verification; retiring them is worth doing for its own sake.)
+- **An `admin_ui`-flagged key is not automatically granted anything.**
+  The flag controls dashboard login, not bucket access.
+
+Public-read buckets need no key, since their plain URL already works.
+
+Give it a key of its own rather than reusing the one you log in with:
+
+```
+/keys → Generate ("admin UI link signing") → grant it read on *
+```
+
+Share links name the key that signed them, and rotating that key is the
+only way to revoke a link before it expires. Keeping it separate means
+changing your admin login does not invalidate every link you have handed
+out, and killing a leaked link does not lock you out of the dashboard.
+
 ## 2. NPM upstream
 
 Point `objects.harvelab.com` at `yomi:8333`. (Same upstream the seaweed
