@@ -61,10 +61,11 @@ curl -sS http://localhost:8333/healthz
 #   * `x-amz-date` must be present. Without it the credential cannot be
 #     extracted at all, the request falls through to the anonymous path,
 #     and you are testing nothing.
-#   * KAFUN_KEYS is comma-separated — take one entry, not the whole list.
+#   * KAFUN_KEYS is comma-separated `id:secret` pairs — take one entry,
+#     then its id.
 #   * Point it at a bucket that is NOT public-read. Anonymous reads
 #     succeed on a public bucket, so a public one cannot fail this check.
-KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2 | cut -d, -f1)
+KEY=$(grep ^KAFUN_KEYS /srv/kafun/kafun.env | cut -d= -f2 | cut -d, -f1 | cut -d: -f1)
 DATE=$(date -u +%Y%m%d)
 AUTH="AWS4-HMAC-SHA256 Credential=$KEY/$DATE/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
 curl -sS -o /dev/null -w 'authed list: %{http_code}\n' \
@@ -78,12 +79,12 @@ curl -sS -o /dev/null -w 'admin: %{http_code}\n' http://localhost:8334/buckets
 #   302 = admin UI requires a login, as it should
 ```
 
-The bogus `Signature=00` above only works because `KAFUN_KEYS` keys are
-bootstrapped with an empty secret and skip signature verification — see
-§1d, which is about why you do not want to leave them that way. Once a
-key has a real secret this check must use a properly signed request:
-`aws s3api list-objects-v2 --endpoint-url ...`, or `mix kafun.migrate`
-against the deployment.
+⚠️ Every key has a real secret and every signature is checked, so
+`Signature=00` will be **rejected** — that check as written only tells
+you the key is recognised, not that it works. To prove a key end to end,
+issue a properly signed request: `aws s3api list-objects-v2
+--endpoint-url ...`, or `mix kafun.migrate --dry-run` against the
+deployment.
 
 ## 1b. Admin UI login
 
@@ -148,10 +149,9 @@ share button reports that it has nothing to sign with.
 
 Two things commonly leave a deployment without one:
 
-- **`KAFUN_KEYS` bootstrap keys have empty secrets.** They may hold a
-  global admin grant and still be unusable here — there is no secret to
-  sign with. (They are also the last credentials that skip signature
-  verification; retiring them is worth doing for its own sake.)
+- **A key with no secret cannot sign.** Kafun no longer creates such keys
+  (§1d), but one seeded by an older version may still be in the table; it
+  can hold a global admin grant and still be unusable here.
 - **An `admin_ui`-flagged key is not automatically granted anything.**
   The flag controls dashboard login, not bucket access.
 
@@ -168,48 +168,40 @@ only way to revoke a link before it expires. Keeping it separate means
 changing your admin login does not invalidate every link you have handed
 out, and killing a leaked link does not lock you out of the dashboard.
 
-## 1d. Retire the KAFUN_KEYS bootstrap keys
+## 1d. Access keys
 
-Keys listed in `KAFUN_KEYS` are created on first boot with an **empty
-secret**, and kafun skips SigV4 signature verification for any key whose
-secret is empty. That is deliberate — it is what lets a deployment
-migrate onto kafun without reconfiguring every client on the same day —
-but it has a consequence worth stating plainly:
+Keys are seeded from `KAFUN_KEYS`, a comma-separated list of `id:secret`
+pairs. Each one that is new gets a row in `access_keys` and a global
+`* : admin` grant. Only the first colon separates, so a secret may
+contain them.
 
-> For an empty-secret key, the access key **id is the entire
-> credential**. Anyone who learns the id has whatever that key is
-> granted, and the bootstrap grants it `* : admin`.
+**A bare id — no colon, no secret — is refused, with a startup error
+naming it.** Earlier versions accepted one and created a key with an
+empty secret, which skipped signature verification entirely. That is a
+sharper edge than it sounds: for such a key the access key **id is the
+whole credential**, and an id is not handled like a secret by anything.
+It appears in client config, in URLs, in logs, in error messages and in
+documentation examples, on the assumption that it is useless without the
+matching secret. Kafun no longer creates keys for which that assumption
+is false.
 
-An access key id is not treated as a secret by anything: it appears in
-client config, in URLs, in logs, in error messages, and in documentation
-examples. So until these keys are retired, treat the id as if it were a
-password — and do not assume it has stayed private.
-
-Retire them as soon as the clients using them can be reconfigured:
+An id already in the table is **left completely alone** on boot. A secret
+you rotated in the UI, a grant you narrowed, a key you revoked — none of
+them are undone by a restart, and the env value is not re-applied. The
+practical consequence is that `KAFUN_KEYS` describes how a deployment was
+*seeded*, not what is currently active. Check the table, not the env:
 
 ```sh
-# 1. Which bootstrap keys still exist, and are they still in use?
 sqlite3 -readonly /sanzu/objects/index.db \
-  "SELECT id, COALESCE(datetime(last_used_at,'unixepoch'),'never'), description
-   FROM access_keys WHERE secret = '' AND status = 'active';"
+  "SELECT id, status, COALESCE(datetime(last_used_at,'unixepoch'),'never')
+   FROM access_keys;"
 ```
 
-Then, per key, either:
-
-- **Give it a real secret** — `/keys` → Rotate secret. Signature
-  verification switches on immediately, so every client using that key
-  must be given the new secret at the same time or it starts failing.
-- **Or replace it** — generate a new key with the grants that client
-  actually needs (rarely `* : admin`), move the client to it, confirm
-  from `last_used_at` that the old one has gone quiet, then revoke.
-
-The second is better where you can afford the coordination: it also
-sheds the over-broad grant, and a key that has gone quiet is safe to
-revoke in a way that a key you *believe* is unused is not.
-
-Once no empty-secret keys remain, the verification bypass in
-`Kafun.Auth`/`SigV4.verify` can be deleted outright and every request
-has to carry a real signature.
+The global `* : admin` grant the bootstrap hands out is broader than most
+clients need. For anything beyond getting a deployment running, generate
+a key on `/keys` and grant it only the buckets it uses — `last_used_at`
+above then tells you when an over-broad key has gone quiet and is safe to
+revoke.
 
 ## 2. NPM upstream
 
