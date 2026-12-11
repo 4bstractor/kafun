@@ -209,6 +209,61 @@ defmodule KafunTest do
       assert {:error, :invalid_signature} =
                SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
     end
+
+    # Fixtures signed by real botocore (S3SigV4Auth, clock pinned to
+    # 2026-05-05T12:00:00Z) — not by our own signer, which would agree with
+    # our verifier however wrong both were. Regression for tame #1789: a key
+    # with a space failed SignatureDoesNotMatch because the wire path, already
+    # percent-encoded, was encoded a second time (`%20` → `%2520`).
+    @botocore_body_sha "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+
+    defp botocore_conn(path, signature) do
+      conn = Plug.Test.conn(:put, path, "x")
+
+      [
+        {"content-type", "text/plain"},
+        {"x-amz-date", "20260505T120000Z"},
+        {"x-amz-content-sha256", @botocore_body_sha},
+        {"authorization",
+         "AWS4-HMAC-SHA256 Credential=AKIDSPACE/20260505/us-east-1/s3/aws4_request, " <>
+           "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, " <>
+           "Signature=#{signature}"}
+      ]
+      |> Enum.reduce(conn, fn {k, v}, c -> Plug.Conn.put_req_header(c, k, v) end)
+      |> then(&%{&1 | req_headers: [{"host", "www.example.com"} | &1.req_headers]})
+    end
+
+    test "verify accepts a botocore-signed key containing a space" do
+      conn =
+        botocore_conn(
+          "/bkt/sprites/Adelheid/deep%20kiss.webp",
+          "4b1df9862e2d5781517d16567cf15cf57f63306d0534c80488dd23b1a5b10ce7"
+        )
+
+      assert {:ok, "AKIDSPACE"} = SigV4.verify(conn, lookup(%{"AKIDSPACE" => "spacesecret"}))
+    end
+
+    test "verify accepts a botocore-signed key with ( ) + and %" do
+      # `a (1)+b%c.txt` — `+` must stay a literal plus and `%` must round-trip.
+      conn =
+        botocore_conn(
+          "/bkt/a%20%281%29%2Bb%25c.txt",
+          "873ff3be527cddcdf3b91b2bcbf33fc6ba67b4d843f3d663d2b305436355e49a"
+        )
+
+      assert {:ok, "AKIDSPACE"} = SigV4.verify(conn, lookup(%{"AKIDSPACE" => "spacesecret"}))
+    end
+
+    test "control: the same botocore fixture fails under the wrong secret" do
+      conn =
+        botocore_conn(
+          "/bkt/sprites/Adelheid/deep%20kiss.webp",
+          "4b1df9862e2d5781517d16567cf15cf57f63306d0534c80488dd23b1a5b10ce7"
+        )
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(conn, lookup(%{"AKIDSPACE" => "not-the-secret"}))
+    end
   end
 
   describe "Auth.SigV4 (presigned URLs)" do
@@ -231,6 +286,37 @@ defmodule KafunTest do
           Keyword.take(opts, [:access_key, :secret_key, :now, :expires_in, :region, :service])
         )
       )
+    end
+
+    test "presign of a key with a space matches botocore byte-for-byte" do
+      # botocore S3SigV4QueryAuth, expires=900, clock pinned to 2026-05-05T12:00Z.
+      # Before tame #1789's fix our signer double-encoded the path, so it only
+      # agreed with our own (equally wrong) verifier.
+      url =
+        SigV4.presign(:get, "http://www.example.com/bkt/sprites/Adelheid/deep%20kiss.webp",
+          access_key: "AKIDSPACE",
+          secret_key: "spacesecret",
+          expires_in: 900,
+          now: ~U[2026-05-05 12:00:00Z]
+        )
+
+      assert URI.decode_query(URI.parse(url).query)["X-Amz-Signature"] ==
+               "d67089d6434d172da47b9e7d89d1f3f31850a50dcc4fe196a081d8ac0d21bc52"
+    end
+
+    test "sign of a key with a space matches botocore (migrator against real S3)" do
+      headers =
+        SigV4.sign(:put, "http://www.example.com/bkt/sprites/Adelheid/deep%20kiss.webp",
+          [{"content-type", "text/plain"}],
+          access_key: "AKIDSPACE",
+          secret_key: "spacesecret",
+          payload: {:hash, "x"},
+          now: ~U[2026-05-05 12:00:00Z]
+        )
+
+      auth = Enum.find_value(headers, fn {k, v} -> if k == "authorization", do: v end)
+      assert auth =~ "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,"
+      assert auth =~ "Signature=4b1df9862e2d5781517d16567cf15cf57f63306d0534c80488dd23b1a5b10ce7"
     end
 
     test "presign emits every parameter S3 clients expect" do
@@ -847,6 +933,27 @@ defmodule KafunTest do
 
       # And the object is really there.
       assert {:ok, %{size: 0}} = Index.get("photos", "generated.png")
+    end
+
+    test "a key with a space round-trips through the gate and lands decoded (tame #1789)" do
+      put_url =
+        SigV4.presign(:put, url_for("photos", "sprites/deep%20kiss.webp"),
+          access_key: "PSKEY",
+          secret_key: "ps-secret"
+        )
+
+      assert presigned_router_call(:put, put_url, "kiss").status == 200
+      assert {:ok, %{size: 4}} = Index.get("photos", "sprites/deep kiss.webp")
+
+      get_url =
+        SigV4.presign(:get, url_for("photos", "sprites/deep%20kiss.webp"),
+          access_key: "READER",
+          secret_key: "reader-secret"
+        )
+
+      conn = presigned_router_call(:get, get_url)
+      assert conn.status == 200
+      assert conn.resp_body == "kiss"
     end
 
     test "a presigned GET reads back without a credential" do
