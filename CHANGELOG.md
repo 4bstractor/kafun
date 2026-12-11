@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-12-11
+
+### Fixed
+
+- **Keys that need URL-escaping no longer fail signature checks.** A
+  boto3 `PutObject` for `sprites/Adelheid/deep kiss.webp` was refused
+  with `SignatureDoesNotMatch`. The verifier built the SigV4 canonical
+  URI from the request path as received, which is already
+  percent-encoded, and then encoded it again (`%20` → `%2520`). Any key
+  containing a space, `( ) + %` or non-ASCII was affected. Each segment
+  is now decoded, then encoded exactly once; `+` stays a literal plus.
+- **`SigV4.sign/4` and `presign/3` had the same double-encoding**, which
+  is why kafun's own clients (admin share links, the migrator against
+  kafun) never noticed. The migrator pulling such a key from real S3
+  would have been refused. Both now match botocore byte-for-byte; the
+  regression tests compare against botocore-generated fixtures rather
+  than against kafun's own signer.
+
 ## [0.6.1] — 2026-08-22
 
 ### Fixed
@@ -310,7 +328,11 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/4bstractor/kafun/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/4bstractor/kafun/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/4bstractor/kafun/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/4bstractor/kafun/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/4bstractor/kafun/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/4bstractor/kafun/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/4bstractor/kafun/compare/v0.3.1...v0.4.0
