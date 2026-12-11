@@ -209,6 +209,61 @@ defmodule KafunTest do
       assert {:error, :invalid_signature} =
                SigV4.verify(conn, lookup(%{"AKID0" => "supersecret"}))
     end
+
+    # Fixtures signed by real botocore (S3SigV4Auth, clock pinned to
+    # 2026-05-05T12:00:00Z) — not by our own signer, which would agree with
+    # our verifier however wrong both were. Regression for tame #1789: a key
+    # with a space failed SignatureDoesNotMatch because the wire path, already
+    # percent-encoded, was encoded a second time (`%20` → `%2520`).
+    @botocore_body_sha "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+
+    defp botocore_conn(path, signature) do
+      conn = Plug.Test.conn(:put, path, "x")
+
+      [
+        {"content-type", "text/plain"},
+        {"x-amz-date", "20260505T120000Z"},
+        {"x-amz-content-sha256", @botocore_body_sha},
+        {"authorization",
+         "AWS4-HMAC-SHA256 Credential=AKIDSPACE/20260505/us-east-1/s3/aws4_request, " <>
+           "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, " <>
+           "Signature=#{signature}"}
+      ]
+      |> Enum.reduce(conn, fn {k, v}, c -> Plug.Conn.put_req_header(c, k, v) end)
+      |> then(&%{&1 | req_headers: [{"host", "www.example.com"} | &1.req_headers]})
+    end
+
+    test "verify accepts a botocore-signed key containing a space" do
+      conn =
+        botocore_conn(
+          "/bkt/sprites/Adelheid/deep%20kiss.webp",
+          "4b1df9862e2d5781517d16567cf15cf57f63306d0534c80488dd23b1a5b10ce7"
+        )
+
+      assert {:ok, "AKIDSPACE"} = SigV4.verify(conn, lookup(%{"AKIDSPACE" => "spacesecret"}))
+    end
+
+    test "verify accepts a botocore-signed key with ( ) + and %" do
+      # `a (1)+b%c.txt` — `+` must stay a literal plus and `%` must round-trip.
+      conn =
+        botocore_conn(
+          "/bkt/a%20%281%29%2Bb%25c.txt",
+          "873ff3be527cddcdf3b91b2bcbf33fc6ba67b4d843f3d663d2b305436355e49a"
+        )
+
+      assert {:ok, "AKIDSPACE"} = SigV4.verify(conn, lookup(%{"AKIDSPACE" => "spacesecret"}))
+    end
+
+    test "control: the same botocore fixture fails under the wrong secret" do
+      conn =
+        botocore_conn(
+          "/bkt/sprites/Adelheid/deep%20kiss.webp",
+          "4b1df9862e2d5781517d16567cf15cf57f63306d0534c80488dd23b1a5b10ce7"
+        )
+
+      assert {:error, :invalid_signature} =
+               SigV4.verify(conn, lookup(%{"AKIDSPACE" => "not-the-secret"}))
+    end
   end
 
   describe "Auth.SigV4 (presigned URLs)" do

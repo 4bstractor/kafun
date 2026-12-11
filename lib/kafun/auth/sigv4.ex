@@ -540,14 +540,28 @@ defmodule Kafun.Auth.SigV4 do
     end
   end
 
-  # AWS canonical URI: the path, with each segment URL-encoded *once*.
+  # AWS canonical URI (S3 flavour): the path, with each segment URL-encoded
+  # *once*. Every path that reaches here is a wire path — `conn.request_path`
+  # on verify, `URI.parse(url).path` on sign/presign — and so is already
+  # percent-encoded. Decode each segment first, or a key `a b` arrives as
+  # `a%20b` and canonicalises as `a%2520b`, which no real client signs
+  # (tame #1789). `+` is a literal plus in a path, so this is `URI.decode`,
+  # never the form-decoding that would turn it into a space.
   defp canonical_uri(nil), do: "/"
   defp canonical_uri(""), do: "/"
 
   defp canonical_uri(path) do
     path
     |> String.split("/", trim: false)
-    |> Enum.map_join("/", &uri_encode_segment/1)
+    |> Enum.map_join("/", &(&1 |> decode_segment() |> uri_encode_segment()))
+  end
+
+  # A malformed escape (`%zz`) cannot be a path any client signed; keep the
+  # segment as-is and let the signature comparison fail.
+  defp decode_segment(seg) do
+    URI.decode(seg)
+  rescue
+    ArgumentError -> seg
   end
 
   defp canonical_query_string(q, opts \\ [])
