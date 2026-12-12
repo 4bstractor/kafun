@@ -3333,6 +3333,50 @@ defmodule KafunTest do
       assert conn.resp_body =~ "<Key>plain</Key>"
     end
 
+    test "encoding-type=url round-trips through botocore's decoder (tame #3263)" do
+      # botocore auto-sets encoding-type=url and decodes Key, Prefix,
+      # Delimiter and CommonPrefixes with urllib's `unquote_plus` — the same
+      # as URI.decode_www_form/1. A bare `+` therefore reads as a space, so
+      # every reserved character has to be escaped, not just the unsafe ones.
+      awkward = ["a (1)+b%c.txt", "q?x=1&y=2#frag", "semi;colon:at@!$'*,[]", "plus+dir/x"]
+
+      for k <- awkward do
+        :ok = Index.put("imouto", k, 1, "deadbeef", nil, 1_700_000_000)
+      end
+
+      botocore_decode = &URI.decode_www_form/1
+
+      conn =
+        Plug.Test.conn(:get, "/imouto?list-type=2&encoding-type=url")
+        |> Kafun.Router.call(Kafun.Router.init([]))
+
+      keys =
+        Regex.scan(~r|<Key>([^<]*)</Key>|, conn.resp_body, capture: :all_but_first)
+        |> Enum.map(fn [k] -> k |> unxml() |> botocore_decode.() end)
+
+      for k <- awkward, do: assert(k in keys, "#{inspect(k)} listed as something else: #{inspect(keys)}")
+      assert "with space/01" in keys
+
+      # Prefix, Delimiter and CommonPrefixes go through the same decoder.
+      conn =
+        Plug.Test.conn(:get, "/imouto?list-type=2&encoding-type=url&delimiter=%2B&prefix=plus%2B")
+        |> Kafun.Router.call(Kafun.Router.init([]))
+
+      [prefix] = Regex.run(~r|<Prefix>([^<]*)</Prefix>|, conn.resp_body, capture: :all_but_first)
+      [delim] = Regex.run(~r|<Delimiter>([^<]*)</Delimiter>|, conn.resp_body, capture: :all_but_first)
+      assert botocore_decode.(prefix) == "plus+"
+      assert botocore_decode.(delim) == "+"
+    end
+
+    defp unxml(s),
+      do:
+        s
+        |> String.replace("&apos;", "'")
+        |> String.replace("&quot;", "\"")
+        |> String.replace("&lt;", "<")
+        |> String.replace("&gt;", ">")
+        |> String.replace("&amp;", "&")
+
     test "no encoding-type leaves keys as raw XML-escaped strings" do
       conn =
         Plug.Test.conn(:get, "/imouto?list-type=2") |> Kafun.Router.call(Kafun.Router.init([]))
