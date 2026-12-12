@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] — 2026-12-12
+
+### Fixed
+
+- **Keys containing `+` are listed under their real name.** With
+  `encoding-type=url` — which boto3 sets on every ListObjectsV2 — keys,
+  prefixes, delimiters and common prefixes were encoded with
+  `URI.encode/1`, leaving reserved characters bare. boto3 decodes those
+  fields form-style, so `a (1)+b%c.txt` was listed as `a (1) b%c.txt`
+  and a list-then-GET client asked for a key that does not exist. Only
+  unreserved characters and `/` are now left literal; everything else
+  is percent-encoded, which decodes the same either way. Stored objects
+  were never affected.
+
 ## [0.6.2] — 2026-12-11
 
 ### Fixed
@@ -328,7 +342,8 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/4bstractor/kafun/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/4bstractor/kafun/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/4bstractor/kafun/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/4bstractor/kafun/compare/v0.5.0...v0.6.0
