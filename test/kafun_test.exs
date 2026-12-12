@@ -3047,6 +3047,153 @@ defmodule KafunTest do
     end
   end
 
+  describe "Stored object headers — Cache-Control & co. (tame #1405)" do
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-hdrs-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      Application.put_env(:kafun, :root, tmp)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+      on_exit(fn -> File.rm_rf!(tmp) end)
+
+      Plug.Test.conn(:put, "/art") |> call()
+      :ok
+    end
+
+    @immutable "public, max-age=31536000, immutable"
+
+    defp call(conn), do: Kafun.Router.call(conn, Kafun.Router.init([]))
+    defp hdr(conn, name), do: Plug.Conn.get_resp_header(conn, name)
+
+    defp put_with(key, headers, body \\ "bytes") do
+      Enum.reduce(headers, Plug.Test.conn(:put, "/art/#{key}", body), fn {k, v}, c ->
+        Plug.Conn.put_req_header(c, k, v)
+      end)
+      |> call()
+    end
+
+    test "what biwa PUTs is what GET and HEAD answer — not Plug's no-cache default" do
+      assert put_with("albums/1/abc.webp", [{"cache-control", @immutable}]).status == 200
+
+      get = Plug.Test.conn(:get, "/art/albums/1/abc.webp") |> call()
+      assert get.status == 200
+      assert hdr(get, "cache-control") == [@immutable]
+
+      head = Plug.Test.conn(:head, "/art/albums/1/abc.webp") |> call()
+      assert hdr(head, "cache-control") == [@immutable]
+    end
+
+    test "Range GETs carry the stored headers too" do
+      put_with("r", [{"cache-control", @immutable}], "0123456789")
+
+      conn = Plug.Test.conn(:get, "/art/r") |> Plug.Conn.put_req_header("range", "bytes=0-3") |> call()
+      assert conn.status == 206
+      assert hdr(conn, "cache-control") == [@immutable]
+    end
+
+    test "the rest of the set round-trips" do
+      put_with("doc.txt.gz", [
+        {"content-disposition", ~s|attachment; filename="doc.txt"|},
+        {"content-encoding", "gzip"},
+        {"content-language", "ja"},
+        {"expires", "Thu, 01 Dec 2027 16:00:00 GMT"}
+      ])
+
+      conn = Plug.Test.conn(:head, "/art/doc.txt.gz") |> call()
+      assert hdr(conn, "content-disposition") == [~s|attachment; filename="doc.txt"|]
+      assert hdr(conn, "content-encoding") == ["gzip"]
+      assert hdr(conn, "content-language") == ["ja"]
+      assert hdr(conn, "expires") == ["Thu, 01 Dec 2027 16:00:00 GMT"]
+    end
+
+    test "an object stored without one keeps the existing default" do
+      put_with("plain", [])
+      conn = Plug.Test.conn(:get, "/art/plain") |> call()
+      assert hdr(conn, "cache-control") == ["max-age=0, private, must-revalidate"]
+      assert hdr(conn, "content-disposition") == []
+    end
+
+    test "a 304 carries Cache-Control and Expires, so a browser can refresh its copy" do
+      put_with("c", [{"cache-control", @immutable}, {"expires", "Thu, 01 Dec 2027 16:00:00 GMT"},
+                     {"content-language", "ja"}])
+
+      [etag] = hdr(Plug.Test.conn(:head, "/art/c") |> call(), "etag")
+
+      for method <- [:get, :head] do
+        conn = Plug.Test.conn(method, "/art/c") |> Plug.Conn.put_req_header("if-none-match", etag) |> call()
+        assert conn.status == 304
+        assert hdr(conn, "cache-control") == [@immutable]
+        assert hdr(conn, "expires") == ["Thu, 01 Dec 2027 16:00:00 GMT"]
+        # Only the freshness pair — not the representation headers.
+        assert hdr(conn, "content-language") == []
+      end
+    end
+
+    test "an overwriting PUT replaces the set, as S3 does" do
+      put_with("o", [{"cache-control", @immutable}])
+      put_with("o", [])
+      conn = Plug.Test.conn(:head, "/art/o") |> call()
+      assert hdr(conn, "cache-control") == ["max-age=0, private, must-revalidate"]
+    end
+
+    test "aws-chunked framing is stripped from Content-Encoding, the real coding kept" do
+      data = "gzipped-ish bytes"
+
+      conn =
+        Plug.Test.conn(:put, "/art/z", chunked(data))
+        |> Plug.Conn.put_req_header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        |> Plug.Conn.put_req_header("content-encoding", "aws-chunked,gzip")
+        |> Plug.Conn.put_req_header("x-amz-decoded-content-length", Integer.to_string(byte_size(data)))
+        |> call()
+
+      assert conn.status == 200
+      get = Plug.Test.conn(:get, "/art/z") |> call()
+      assert get.resp_body == data
+      assert hdr(get, "content-encoding") == ["gzip"]
+    end
+
+    test "CopyObject COPY carries the source's headers; REPLACE takes the request's" do
+      put_with("src", [{"cache-control", @immutable}, {"content-language", "ja"}])
+
+      Plug.Test.conn(:put, "/art/copied", "")
+      |> Plug.Conn.put_req_header("x-amz-copy-source", "/art/src")
+      |> call()
+
+      assert hdr(Plug.Test.conn(:head, "/art/copied") |> call(), "cache-control") == [@immutable]
+
+      Plug.Test.conn(:put, "/art/replaced", "")
+      |> Plug.Conn.put_req_header("x-amz-copy-source", "/art/src")
+      |> Plug.Conn.put_req_header("x-amz-metadata-directive", "REPLACE")
+      |> Plug.Conn.put_req_header("cache-control", "no-store")
+      |> call()
+
+      head = Plug.Test.conn(:head, "/art/replaced") |> call()
+      assert hdr(head, "cache-control") == ["no-store"]
+      # REPLACE means the request is authoritative: what it omits is gone.
+      assert hdr(head, "content-language") == []
+    end
+
+    test "headers given at multipart Initiate are applied on Complete" do
+      init =
+        Plug.Test.conn(:post, "/art/big?uploads")
+        |> Plug.Conn.put_req_header("cache-control", @immutable)
+        |> call()
+
+      [_, upload_id] = Regex.run(~r{<UploadId>(.+?)</UploadId>}, init.resp_body)
+
+      part = Plug.Test.conn(:put, "/art/big?partNumber=1&uploadId=#{upload_id}", "mp") |> call()
+      [quoted] = hdr(part, "etag")
+
+      Plug.Test.conn(
+        :post,
+        "/art/big?uploadId=#{upload_id}",
+        ~s|<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>#{quoted}</ETag></Part></CompleteMultipartUpload>|
+      )
+      |> call()
+
+      assert hdr(Plug.Test.conn(:head, "/art/big") |> call(), "cache-control") == [@immutable]
+    end
+  end
+
   describe "Router CopyObject + UploadPartCopy" do
     setup do
       tmp = Path.join(System.tmp_dir!(), "kafun-copy-#{System.unique_integer([:positive])}")
