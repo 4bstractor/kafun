@@ -35,7 +35,7 @@ defmodule Kafun.S3XML do
   def list_objects(bucket, prefix, delimiter, max_keys, entries, common_prefixes, truncated?, next, opts \\ []) do
     encoding_type = Keyword.get(opts, :encoding_type)
     fetch_owner? = Keyword.get(opts, :fetch_owner, false)
-    enc = if encoding_type == "url", do: &URI.encode/1, else: &Function.identity/1
+    enc = if encoding_type == "url", do: &url_encode_listing/1, else: &Function.identity/1
 
     [
       ~s|<?xml version="1.0" encoding="UTF-8"?>|,
@@ -449,6 +449,14 @@ defmodule Kafun.S3XML do
 
   @doc "Continuation tokens — opaque to clients, decodable here."
   def token_encode(key), do: Base.url_encode64(key, padding: false)
+
+  # `encoding-type=url` for listings. botocore decodes these fields with
+  # `unquote_plus`, so anything left bare that form-decoding treats
+  # specially is misread — `+` most of all, which comes back as a space
+  # (tame #3263). Keep only unreserved characters and `/` literal; that
+  # decodes identically under `unquote` and `unquote_plus`. `URI.encode/1`
+  # is wrong here because it leaves every reserved character bare.
+  defp url_encode_listing(s), do: URI.encode(s, &(URI.char_unreserved?(&1) or &1 == ?/))
   def token_decode(nil), do: ""
   def token_decode(""), do: ""
 
