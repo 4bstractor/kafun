@@ -169,16 +169,29 @@ defmodule Kafun.Admin.BucketLive do
       key_id == "" ->
         {:noreply, assign(socket, notice: {:error, "pick an access key first"})}
 
+      # No default permission: a submit that only touched the key field used
+      # to grant `read` and look like success (tame #1405).
+      perm == "" ->
+        {:noreply, assign(socket, notice: {:error, "pick a permission"})}
+
       perm not in ~w(read write admin) ->
         {:noreply, assign(socket, notice: {:error, "invalid permission"})}
 
       true ->
-        :ok = Index.upsert_grant(key_id, socket.assigns.bucket, String.to_atom(perm))
+        bucket = socket.assigns.bucket
+        previous = current_grant(socket.assigns.grants, key_id)
+        :ok = Index.upsert_grant(key_id, bucket, String.to_atom(perm))
 
-        {:noreply,
-         socket
-         |> load_perms()
-         |> assign(notice: {:info, "granted #{perm} on #{socket.assigns.bucket} to #{mask_id(key_id)}"})}
+        # upsert_grant replaces: say so when it changed an existing grant,
+        # so a mistaken pick can't silently downgrade a key.
+        message =
+          case previous do
+            nil -> "granted #{perm} on #{bucket} to #{key_id}"
+            ^perm -> "#{key_id} already had #{perm} on #{bucket}"
+            old -> "changed #{key_id} on #{bucket} from #{old} to #{perm}"
+          end
+
+        {:noreply, socket |> load_perms() |> assign(notice: {:info, message})}
     end
   end
 
@@ -404,6 +417,28 @@ defmodule Kafun.Admin.BucketLive do
       available_keys:
         Index.list_access_keys() |> Enum.filter(&(&1.status == :active))
     )
+  end
+
+  defp current_grant(grants, key_id) do
+    Enum.find_value(grants, fn g ->
+      if g.access_key_id == key_id, do: to_string(g.permission)
+    end)
+  end
+
+  # Full id, description, and any grant the key already holds here. Ids are
+  # not secrets, and the masked `OSKV…P6RG` form is what made two keys
+  # easy to confuse in this menu (tame #1405).
+  defp key_option_label(k, grants) do
+    [
+      k.id,
+      if(k.description != "", do: " · " <> k.description),
+      case current_grant(grants, k.id) do
+        nil -> nil
+        perm -> " (has #{perm})"
+      end
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join()
   end
 
   defp mask_id(id) when byte_size(id) >= 8 do
@@ -649,12 +684,11 @@ defmodule Kafun.Admin.BucketLive do
           <select name="access_key_id" style="max-width: 360px;">
             <option value="">— select an access key —</option>
             <%= for k <- @available_keys do %>
-              <option value={k.id}>
-                {mask_id(k.id)}{if k.description != "", do: " · " <> k.description, else: ""}
-              </option>
+              <option value={k.id}>{key_option_label(k, @grants)}</option>
             <% end %>
           </select>
           <select name="permission">
+            <option value="">— permission —</option>
             <option value="read">read</option>
             <option value="write">write</option>
             <option value="admin">admin</option>

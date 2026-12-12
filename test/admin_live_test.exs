@@ -192,6 +192,43 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive grant form (tame #1405)" do
+    setup do
+      :ok = Index.create_access_key("OSKVNZLIEXBWI86XP6RG", "s1", "")
+      :ok = Index.create_access_key("OSKVAAAAAAAAAAAXP6RG", "s2", "")
+      :ok
+    end
+
+    defp grant(lv, key_id, perm) do
+      lv
+      |> form("form[phx-submit=add_grant]", %{"access_key_id" => key_id, "permission" => perm})
+      |> render_submit()
+    end
+
+    test "keys are listed by full id, so two lookalikes are distinguishable" do
+      {:ok, _lv, html} = live(build_conn(), "/buckets/upbucket")
+      # The visible option text, not just the value attribute.
+      for id <- ["OSKVNZLIEXBWI86XP6RG", "OSKVAAAAAAAAAAAXP6RG"] do
+        assert html =~ ~r/<option value="#{id}">\s*#{id}/
+      end
+    end
+
+    test "there is no default permission; submitting without one grants nothing" do
+      {:ok, lv, _html} = live(build_conn(), "/buckets/upbucket")
+      assert grant(lv, "OSKVNZLIEXBWI86XP6RG", "") =~ "pick a permission"
+      assert Index.list_bucket_grants("upbucket") == []
+    end
+
+    test "re-granting says what it replaced, and the menu shows the existing grant" do
+      {:ok, lv, _html} = live(build_conn(), "/buckets/upbucket")
+      assert grant(lv, "OSKVNZLIEXBWI86XP6RG", "write") =~ "granted write on upbucket"
+
+      html = grant(lv, "OSKVNZLIEXBWI86XP6RG", "read")
+      assert html =~ "changed OSKVNZLIEXBWI86XP6RG on upbucket from write to read"
+      assert html =~ "OSKVNZLIEXBWI86XP6RG (has read)"
+    end
+  end
+
   describe "admin login" do
     alias Kafun.Admin.Accounts
 
