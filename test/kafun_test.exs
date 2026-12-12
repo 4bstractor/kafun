@@ -2190,6 +2190,50 @@ defmodule KafunTest do
       assert :not_found == Index.get("b", "k")
     end
 
+    test "stored headers round-trip, and a put replaces them" do
+      h = %{"cache-control" => "public, max-age=31536000, immutable"}
+      :ok = Index.put("b", "k", 1, "e", "image/webp", 0, %{"x" => "1"}, h)
+      assert {:ok, %{headers: ^h, meta: %{"x" => "1"}}} = Index.get("b", "k")
+
+      # Like an S3 PUT, a put without headers leaves the object with none.
+      :ok = Index.put("b", "k", 1, "e", "image/webp", 0)
+      assert {:ok, %{headers: headers}} = Index.get("b", "k")
+      assert headers == %{}
+    end
+
+    test "uploads carry stored headers from initiate to get_upload" do
+      h = %{"content-disposition" => "attachment"}
+      :ok = Index.init_upload("UP1", "b", "k", nil, %{}, h)
+      assert {:ok, %{headers: ^h}} = Index.get_upload("UP1")
+    end
+
+    test "a pre-headers database gains the column on boot and reads as empty", %{tmp: tmp} do
+      # A DB from before the column existed: objects + uploads in their
+      # previous shape, with a row in each.
+      legacy = Path.join(tmp, "legacy.db")
+      {:ok, c} = Exqlite.Sqlite3.open(legacy)
+
+      :ok =
+        Exqlite.Sqlite3.execute(c, """
+        CREATE TABLE objects (bucket TEXT NOT NULL, key TEXT NOT NULL, size INTEGER NOT NULL,
+          etag TEXT NOT NULL, content_type TEXT, mtime INTEGER NOT NULL,
+          meta TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (bucket, key)) WITHOUT ROWID;
+        CREATE TABLE uploads (upload_id TEXT PRIMARY KEY, bucket TEXT NOT NULL,
+          key TEXT NOT NULL, content_type TEXT, initiated_at INTEGER NOT NULL,
+          meta TEXT NOT NULL DEFAULT '{}') WITHOUT ROWID;
+        INSERT INTO objects VALUES ('old', 'k', 3, 'e', 'text/plain', 0, '{}');
+        INSERT INTO uploads VALUES ('OLDUP', 'old', 'k', NULL, 0, '{}');
+        """)
+
+      :ok = Exqlite.Sqlite3.close(c)
+
+      stop_supervised!(Index)
+      start_supervised!({Index, db_path: legacy})
+
+      assert {:ok, %{size: 3, headers: %{}}} = Index.get("old", "k")
+      assert {:ok, %{headers: %{}}} = Index.get_upload("OLDUP")
+    end
+
     test "backup_to/1 produces a readable snapshot of the index", %{tmp: tmp} do
       :ok = Index.put("b", "k", 5, "etag", nil, 0)
 
