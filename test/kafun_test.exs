@@ -1098,6 +1098,43 @@ defmodule KafunTest do
       end
     end
 
+    test "carries stored headers, and copies a gzip-encoded object byte-for-byte",
+         %{src_url: src_url, dst_url: dst_url} do
+      Plug.Test.conn(:put, "/hdr-src") |> Kafun.Router.call(Kafun.Router.init([]))
+      gz = :zlib.gzip("hello, compressed world")
+
+      Plug.Test.conn(:put, "/hdr-src/art.webp", "img")
+      |> Plug.Conn.put_req_header("cache-control", "public, max-age=31536000, immutable")
+      |> Kafun.Router.call(Kafun.Router.init([]))
+
+      Plug.Test.conn(:put, "/hdr-src/log.txt", gz)
+      |> Plug.Conn.put_req_header("content-encoding", "gzip")
+      |> Kafun.Router.call(Kafun.Router.init([]))
+
+      Plug.Test.conn(:put, "/hdr-src/plain", "p") |> Kafun.Router.call(Kafun.Router.init([]))
+
+      src = Kafun.Migrate.client(src_url, "AKIA0", "")
+      dst = Kafun.Migrate.client(dst_url, "AKIA0", "")
+      first = Kafun.Migrate.run(src, dst, "hdr-src", dst_bucket: "hdr-dst")
+      assert first.copied == 3 and first.failed == 0
+
+      assert {:ok, %{headers: %{"cache-control" => "public, max-age=31536000, immutable"}}} =
+               Index.get("hdr-dst", "art.webp")
+
+      # Byte-exact, encoding kept: Req used to decompress it in flight.
+      assert {:ok, %{headers: %{"content-encoding" => "gzip"}, etag: etag}} =
+               Index.get("hdr-dst", "log.txt")
+
+      assert etag == :crypto.hash(:md5, gz) |> Base.encode16(case: :lower)
+
+      # The source's no-cache *default* is not recorded as if someone set it.
+      assert {:ok, %{headers: plain_headers}} = Index.get("hdr-dst", "plain")
+      assert plain_headers == %{}
+
+      # And because the bytes match, a re-run skips everything.
+      assert Kafun.Migrate.run(src, dst, "hdr-src", dst_bucket: "hdr-dst").skipped == 3
+    end
+
     test "is idempotent: re-running skips already-copied objects",
          %{src_url: src_url, dst_url: dst_url} do
       Plug.Test.conn(:put, "/seaweed-bucket") |> Kafun.Router.call(Kafun.Router.init([]))
