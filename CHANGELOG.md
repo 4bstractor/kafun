@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-16
+
+**Upgrading:** no manual step. Two columns (`objects.headers`,
+`uploads.headers`) are added automatically on first boot. Objects stored
+before this release keep today's caching behaviour until they are
+uploaded again.
+
+### Added
+
+- **Objects keep their `Cache-Control`, `Content-Disposition`,
+  `Content-Encoding`, `Content-Language` and `Expires`.** They were
+  accepted on upload and then dropped, so every GET answered
+  `max-age=0, private, must-revalidate` whatever the uploader asked for,
+  and a page of content-addressed thumbnails was revalidated in full on
+  every load. They are now recorded on PutObject, multipart uploads and
+  CopyObject (following `x-amz-metadata-directive`, as user metadata
+  does), and returned on GET, ranged GET and HEAD. A `304` carries
+  `Cache-Control` and `Expires`, so a browser holding an object cached
+  under the old default learns its real lifetime on the next
+  revalidation. The `aws-chunked` upload framing is not stored as a
+  content encoding.
+- **The admin object page lists these headers**, and editing an
+  object's metadata or renaming it keeps them.
+
+### Changed
+
+- **The bucket grant form is harder to get wrong.** The key menu shows
+  full key ids (masked ids made two keys easy to confuse) and any grant
+  the key already holds on the bucket; the permission menu has no
+  default, so a submit that only picked a key no longer grants `read`;
+  and changing an existing grant says what it replaced.
+
+### Fixed
+
+- **The migrator copies bodies byte-for-byte.** Its HTTP client
+  decompressed `Content-Encoding: gzip` objects in transit, so they were
+  stored decompressed, their ETag never matched the source, and every
+  run copied them again. It now also carries the headers above across.
+
 ## [0.6.3] — 2026-12-12
 
 ### Fixed
@@ -342,7 +381,8 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/4bstractor/kafun/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/4bstractor/kafun/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/4bstractor/kafun/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/4bstractor/kafun/compare/v0.6.0...v0.6.1
