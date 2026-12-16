@@ -8,7 +8,7 @@ defmodule Kafun.Admin.BucketLive do
     router: Kafun.Admin.Router,
     statics: ~w(assets favicon.ico favicon.png)
 
-  alias Kafun.{Index, Storage}
+  alias Kafun.{Index, S3XML, Storage}
 
   @page_size 100
 
@@ -29,7 +29,10 @@ defmodule Kafun.Admin.BucketLive do
           max_upload_mb: max_mb,
           max_upload_files: max_files,
           upload_report: nil,
-          wave_pending: nil
+          wave_pending: nil,
+          cursor: nil,
+          next_cursor: nil,
+          back: []
         )
         |> allow_upload(:files,
           accept: :any,
@@ -51,12 +54,42 @@ defmodule Kafun.Admin.BucketLive do
   def handle_params(params, _uri, socket) do
     prefix = Map.get(params, "prefix", "")
 
+    # `after` is the same opaque token the S3 listing uses as its
+    # continuation-token: the inclusive lower bound of this page. Living in
+    # the URL makes pages linkable and lets the browser's back/forward work.
+    cursor =
+      case S3XML.token_decode(Map.get(params, "after")) do
+        "" -> nil
+        c -> c
+      end
+
     socket =
       socket
-      |> assign(prefix: prefix, upload_prefix: prefix)
+      |> assign(back: back_stack(socket.assigns, prefix, cursor))
+      |> assign(prefix: prefix, upload_prefix: prefix, cursor: cursor)
       |> load_page(prefix)
 
     {:noreply, socket}
+  end
+
+  # Cursors of the pages before this one, oldest first (`nil` = page 1), so
+  # "Previous" is a plain link. Kept in step with every kind of move:
+  #   * new folder, or page 1           → empty
+  #   * a cursor already in the list    → a step back (button or browser): truncate
+  #   * the page we said came next      → a step forward: append where we were
+  #   * anything else (a pasted link)   → :unknown; offer "First page" instead
+  defp back_stack(assigns, prefix, cursor) do
+    cond do
+      cursor == nil or prefix != assigns.prefix -> []
+      is_list(assigns.back) and cursor in assigns.back ->
+        Enum.take_while(assigns.back, &(&1 != cursor))
+
+      cursor == assigns.next_cursor and is_list(assigns.back) ->
+        assigns.back ++ [assigns.cursor]
+
+      true ->
+        :unknown
+    end
   end
 
   @impl true
@@ -447,19 +480,31 @@ defmodule Kafun.Admin.BucketLive do
 
   defp mask_id(id), do: id
 
+  # Reloads the *current* page — after a delete or an upload wave too — so
+  # acting on page 3 leaves you on page 3. `prefix` changes only through
+  # handle_params, which resets the cursor first.
   defp load_page(socket, prefix) do
-    {entries, common_prefixes, truncated?, _next} =
-      Index.list(socket.assigns.bucket,
-        prefix: prefix,
-        delimiter: "/",
-        max_keys: @page_size
-      )
+    opts = [prefix: prefix, delimiter: "/", max_keys: @page_size]
+    opts = if c = socket.assigns.cursor, do: [{:continuation, c} | opts], else: opts
+
+    {entries, common_prefixes, truncated?, next} = Index.list(socket.assigns.bucket, opts)
 
     assign(socket,
       entries: entries,
       common_prefixes: common_prefixes,
-      truncated: truncated?
+      truncated: truncated?,
+      next_cursor: if(truncated?, do: next)
     )
+  end
+
+  defp page_path(bucket, prefix, nil), do: listing_path(bucket, prefix, %{})
+
+  defp page_path(bucket, prefix, cursor),
+    do: listing_path(bucket, prefix, %{"after" => S3XML.token_encode(cursor)})
+
+  defp listing_path(bucket, prefix, params) do
+    params = if prefix == "", do: params, else: Map.put(params, "prefix", prefix)
+    ~p"/buckets/#{bucket}?#{params}"
   end
 
   defp root, do: Application.fetch_env!(:kafun, :root)
@@ -579,7 +624,7 @@ defmodule Kafun.Admin.BucketLive do
       <% end %>
     </form>
 
-    <%= if @entries == [] and @common_prefixes == [] do %>
+    <%= if @entries == [] and @common_prefixes == [] and @cursor == nil do %>
       <div class="empty">No objects under this prefix.</div>
     <% else %>
       <table>
@@ -620,10 +665,22 @@ defmodule Kafun.Admin.BucketLive do
           <% end %>
         </tbody>
       </table>
-      <%= if @truncated do %>
-        <p style="color: #8b949e; margin-top: 0.5rem;">
-          Showing first {@page_size_label} entries. (Pagination wiring is a follow-up.)
-        </p>
+      <%= if @truncated or @cursor != nil do %>
+        <nav class="row pager" style="margin-top: 0.75rem; gap: 0.75rem; align-items: center;">
+          <%= cond do %>
+            <% @cursor == nil -> %>
+            <% is_list(@back) -> %>
+              <.link class="btn" patch={page_path(@bucket, @prefix, List.last(@back))}>← Previous</.link>
+            <% true -> %>
+              <.link class="btn" patch={page_path(@bucket, @prefix, nil)}>⇤ First page</.link>
+          <% end %>
+          <span style="color: #8b949e;">
+            <%= if is_list(@back) do %>Page {length(@back) + 1} · <% end %>{@page_size_label} per page
+          </span>
+          <%= if @truncated do %>
+            <.link class="btn" patch={page_path(@bucket, @prefix, @next_cursor)}>Next →</.link>
+          <% end %>
+        </nav>
       <% end %>
     <% end %>
 
