@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-16
+
+### Added
+
+- **The admin bucket browser pages through every entry.** It used to
+  stop at the first 100 entries under a prefix. The page is now part of the URL
+  (`?after=<token>`, the same continuation token the S3 listing uses),
+  so Next/Previous links, reloads, shared links and the browser's
+  back/forward all land on the right page. Deleting or uploading keeps
+  you on the page you were on, and folders page along with objects.
+
 ## [0.7.0] — 2026-12-16
 
 **Upgrading:** no manual step. Two columns (`objects.headers`,
@@ -381,7 +392,8 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/4bstractor/kafun/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/4bstractor/kafun/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/4bstractor/kafun/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/4bstractor/kafun/compare/v0.6.1...v0.6.2
