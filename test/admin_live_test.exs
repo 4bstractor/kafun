@@ -229,6 +229,109 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive pagination (tame #91)" do
+    # Keys sort as k000..k249, so page n holds k(100n-100)..k(100n-1).
+    setup do
+      for i <- 0..249 do
+        :ok = Index.put("upbucket", "k" <> String.pad_leading("#{i}", 3, "0"), 1, "e", nil, 0)
+      end
+
+      :ok
+    end
+
+    defp keys_on(html), do: Regex.scan(~r|/buckets/upbucket/(k\d{3})"|, html, capture: :all_but_first) |> List.flatten()
+
+    defp next(lv), do: lv |> element("a", "Next →") |> render_click()
+    defp prev(lv), do: lv |> element("a", "← Previous") |> render_click()
+
+    test "pages forward to the end and back to the start" do
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket")
+      assert length(keys_on(html)) == 100
+      assert hd(keys_on(html)) == "k000"
+      assert html =~ "Page 1"
+      refute html =~ "← Previous"
+
+      html = next(lv)
+      assert keys_on(html) |> hd() == "k100"
+      assert List.last(keys_on(html)) == "k199"
+      assert html =~ "Page 2"
+
+      html = next(lv)
+      assert keys_on(html) == for(i <- 200..249, do: "k#{i}")
+      assert html =~ "Page 3"
+      refute html =~ "Next →"
+
+      html = prev(lv)
+      assert hd(keys_on(html)) == "k100" and html =~ "Page 2"
+
+      html = prev(lv)
+      assert hd(keys_on(html)) == "k000" and html =~ "Page 1"
+      refute html =~ "← Previous"
+    end
+
+    test "the page is in the URL, and the browser's back button keeps Previous right" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      next(lv)
+      page2 = assert_patch(lv)
+      assert page2 =~ "after="
+      next(lv)
+      _page3 = assert_patch(lv)
+
+      # Browser back: the URL changes to page 2's without a click on our link.
+      html = render_patch(lv, page2)
+      assert hd(keys_on(html)) == "k100" and html =~ "Page 2"
+      html = prev(lv)
+      assert hd(keys_on(html)) == "k000"
+    end
+
+    test "a pasted link to a later page loads it, offering First page when earlier pages are unknown" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      next(lv)
+      page2 = assert_patch(lv)
+      next(lv)
+      page3 = assert_patch(lv)
+
+      # Page 2 is still known exactly: it is page 1's "next".
+      {:ok, _, html} = live(build_conn(), page2)
+      assert hd(keys_on(html)) == "k100" and html =~ "Page 2" and html =~ "← Previous"
+
+      # Page 3's predecessors are not, so no page number and no Previous.
+      {:ok, _, html} = live(build_conn(), page3)
+      assert hd(keys_on(html)) == "k200"
+      assert html =~ "First page"
+      refute html =~ "← Previous"
+      refute html =~ "Page 3"
+    end
+
+    test "deleting on page 2 stays on page 2" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      next(lv)
+
+      html = lv |> element(~s{button[phx-value-key="k150"]}) |> render_click()
+      assert html =~ "deleted k150"
+      assert hd(keys_on(html)) == "k100"
+      refute "k150" in keys_on(html)
+    end
+
+    test "folders page too, and a folder resets to its own page 1" do
+      for i <- 0..149 do
+        :ok = Index.put("upbucket", "dir" <> String.pad_leading("#{i}", 3, "0") <> "/x", 1, "e", nil, 0)
+      end
+
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket")
+      # 150 folders + 250 keys = 400 rows: four pages.
+      assert html =~ "dir000/"
+      html = next(lv)
+      assert html =~ "dir100/" and html =~ "dir149/"
+      refute html =~ "dir099/"
+
+      html = lv |> element("a", "dir120/") |> render_click()
+      assert html =~ "x"
+      refute html =~ "Next →"
+      refute html =~ "Page 2"
+    end
+  end
+
   describe "admin login" do
     alias Kafun.Admin.Accounts
 
