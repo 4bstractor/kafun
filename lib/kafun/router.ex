@@ -28,7 +28,7 @@ defmodule Kafun.Router do
   use Plug.Router
   require Logger
 
-  alias Kafun.{Auth, Index, Multipart, S3XML, Storage}
+  alias Kafun.{Auth, Index, Multipart, ObjectHeaders, S3XML, Storage}
 
   plug Plug.Logger, log: :info
   plug :stamp_request
@@ -296,9 +296,10 @@ defmodule Kafun.Router do
 
   defp do_initiate(conn, bucket, key) do
     user_meta = collect_user_meta(conn)
+    headers = ObjectHeaders.collect(conn.req_headers)
 
     {:ok, upload_id} =
-      Multipart.initiate(bucket, key, first_header(conn, "content-type"), user_meta)
+      Multipart.initiate(bucket, key, first_header(conn, "content-type"), user_meta, headers)
 
     emit([:multipart, :initiate], %{}, %{
       bucket: bucket,
@@ -419,11 +420,21 @@ defmodule Kafun.Router do
 
   defp do_put_body(conn, bucket, key, started) do
     user_meta = collect_user_meta(conn)
+    headers = ObjectHeaders.collect(conn.req_headers)
     {:ok, conn, size, etag} = Storage.stream_put(conn, root(), bucket, key)
     content_type = first_header(conn, "content-type")
 
     :ok =
-      Index.put(bucket, key, size, etag, content_type, System.system_time(:second), user_meta)
+      Index.put(
+        bucket,
+        key,
+        size,
+        etag,
+        content_type,
+        System.system_time(:second),
+        user_meta,
+        headers
+      )
 
     emit(
       [:put, :stop],
@@ -446,7 +457,7 @@ defmodule Kafun.Router do
          :ok <- eval_copy_preconditions(conn, src_meta),
          {:ok, _size} <- Storage.copy_blob(root(), src_bucket, src_key, dst_bucket, dst_key) do
       now = System.system_time(:second)
-      {dst_ct, dst_user_meta} = resolve_copy_metadata(conn, src_meta)
+      {dst_ct, dst_user_meta, dst_headers} = resolve_copy_metadata(conn, src_meta)
 
       :ok =
         Index.put(
@@ -456,7 +467,8 @@ defmodule Kafun.Router do
           src_meta.etag,
           dst_ct,
           now,
-          dst_user_meta
+          dst_user_meta,
+          dst_headers
         )
 
       emit(
@@ -530,15 +542,17 @@ defmodule Kafun.Router do
   # `x-amz-metadata-directive` controls whether the destination keeps the
   # source's metadata (default `COPY`) or takes a fresh set from the request
   # headers (`REPLACE`). REPLACE means "the request is authoritative" — so
-  # absent meta == empty meta on the destination, by S3 spec.
+  # absent meta == empty meta on the destination, by S3 spec. The stored
+  # standard headers (Cache-Control & co.) follow the same directive.
   defp resolve_copy_metadata(conn, src_meta) do
     case first_header(conn, "x-amz-metadata-directive") do
       "REPLACE" ->
         ct = first_header(conn, "content-type") || src_meta.content_type
-        {ct, collect_user_meta(conn)}
+        {ct, collect_user_meta(conn), ObjectHeaders.collect(conn.req_headers)}
 
       _ ->
-        {src_meta.content_type, Map.get(src_meta, :meta, %{})}
+        {src_meta.content_type, Map.get(src_meta, :meta, %{}),
+         Map.get(src_meta, :headers, %{})}
     end
   end
 
@@ -579,10 +593,7 @@ defmodule Kafun.Router do
       {:ok, meta} ->
         case eval_get_preconditions(conn, meta) do
           :not_modified ->
-            conn
-            |> put_resp_header("etag", ~s|"#{meta.etag}"|)
-            |> put_resp_header("last-modified", http_date(meta.mtime))
-            |> send_resp(304, "")
+            send_not_modified(conn, meta)
 
           {:precondition, header} ->
             error(conn, 412, "PreconditionFailed", "#{header} precondition failed")
@@ -636,10 +647,7 @@ defmodule Kafun.Router do
       {:ok, meta} ->
         case eval_get_preconditions(conn, meta) do
           :not_modified ->
-            conn
-            |> put_resp_header("etag", ~s|"#{meta.etag}"|)
-            |> put_resp_header("last-modified", http_date(meta.mtime))
-            |> send_resp(304, "")
+            send_not_modified(conn, meta)
 
           {:precondition, header} ->
             error(conn, 412, "PreconditionFailed", "#{header} precondition failed")
@@ -865,11 +873,33 @@ defmodule Kafun.Router do
       |> put_resp_header("last-modified", http_date(meta.mtime))
       |> put_resp_header("accept-ranges", "bytes")
       |> put_user_meta(Map.get(meta, :meta, %{}))
+      |> put_stored_headers(Map.get(meta, :headers, %{}))
 
     case meta.content_type do
       nil -> conn
       ct -> put_resp_header(conn, "content-type", ct)
     end
+  end
+
+  # RFC 9110 §15.4.5: a 304 carries the Cache-Control and Expires the 200
+  # would have. Without them a browser that cached an object under the old
+  # `max-age=0` default would revalidate forever and never learn the
+  # object's real lifetime.
+  defp send_not_modified(conn, meta) do
+    freshness = Map.take(Map.get(meta, :headers, %{}), ["cache-control", "expires"])
+
+    conn
+    |> put_resp_header("etag", ~s|"#{meta.etag}"|)
+    |> put_resp_header("last-modified", http_date(meta.mtime))
+    |> put_stored_headers(freshness)
+    |> send_resp(304, "")
+  end
+
+  # Replaces Plug's default `cache-control: max-age=0, private,
+  # must-revalidate` when the object was stored with its own. An object
+  # stored without one keeps that default.
+  defp put_stored_headers(conn, headers) do
+    Enum.reduce(headers, conn, fn {k, v}, acc -> put_resp_header(acc, k, v) end)
   end
 
   defp put_user_meta(conn, %{} = meta) when map_size(meta) == 0, do: conn

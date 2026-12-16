@@ -119,7 +119,10 @@ defmodule Kafun.Admin.ObjectLive do
             cur.etag,
             new_ct,
             System.system_time(:second),
-            new_meta
+            new_meta,
+            # Only content-type and user meta are editable here; the stored
+            # standard headers (Cache-Control & co.) must survive the rewrite.
+            Map.get(cur, :headers, %{})
           )
 
         {:ok, refreshed} = Index.get(socket.assigns.bucket, socket.assigns.key)
@@ -169,7 +172,8 @@ defmodule Kafun.Admin.ObjectLive do
                 cur.etag,
                 cur.content_type,
                 System.system_time(:second),
-                Map.get(cur, :meta, %{})
+                Map.get(cur, :meta, %{}),
+                Map.get(cur, :headers, %{})
               )
 
             :ok = Storage.delete(root(), bucket, old_key)
@@ -201,6 +205,15 @@ defmodule Kafun.Admin.ObjectLive do
   defp humanize_bytes(n), do: "#{Float.round(n / (1024 * 1024 * 1024), 2)} GiB"
 
   defp format_date(unix), do: unix |> DateTime.from_unix!() |> Calendar.strftime("%Y-%m-%d %H:%M:%S")
+
+  # Stored standard headers in display case, in the order S3 documents them.
+  defp stored_headers(meta) do
+    headers = Map.get(meta, :headers, %{})
+
+    for name <- Kafun.ObjectHeaders.names(), value = Map.get(headers, name), value != nil do
+      {name |> String.split("-") |> Enum.map_join("-", &String.capitalize/1), value}
+    end
+  end
 
   defp image?(%{content_type: "image/" <> _}, _), do: true
 
@@ -306,6 +319,9 @@ defmodule Kafun.Admin.ObjectLive do
       <dt>Content-Type</dt><dd>{@meta.content_type || "—"}</dd>
       <dt>Last modified</dt><dd>{format_date(@meta.mtime)}</dd>
       <dt>Full key</dt><dd>{@key}</dd>
+      <%= for {name, value} <- stored_headers(@meta) do %>
+        <dt>{name}</dt><dd>{value}</dd>
+      <% end %>
     </dl>
 
     <%= if Map.get(@meta, :meta, %{}) != %{} do %>

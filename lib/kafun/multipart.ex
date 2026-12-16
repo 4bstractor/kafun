@@ -15,10 +15,11 @@ defmodule Kafun.Multipart do
   end
 
   @spec initiate(String.t(), String.t(), String.t() | nil,
-                 %{optional(String.t()) => String.t()}) :: {:ok, String.t()}
-  def initiate(bucket, key, content_type, meta \\ %{}) do
+                 %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) ::
+          {:ok, String.t()}
+  def initiate(bucket, key, content_type, meta \\ %{}, headers \\ %{}) do
     upload_id = new_upload_id()
-    :ok = Index.init_upload(upload_id, bucket, key, content_type, meta)
+    :ok = Index.init_upload(upload_id, bucket, key, content_type, meta, headers)
     {:ok, upload_id}
   end
 
@@ -64,7 +65,8 @@ defmodule Kafun.Multipart do
           etag,
           upload.content_type,
           System.system_time(:second),
-          Map.get(upload, :meta, %{})
+          Map.get(upload, :meta, %{}),
+          Map.get(upload, :headers, %{})
         )
 
       :ok = Index.clear_upload(upload_id)

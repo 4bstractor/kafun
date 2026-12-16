@@ -125,7 +125,8 @@ defmodule Kafun.Migrate do
           :ok | {:error, term()}
   def put_object(c, bucket, key, body, opts \\ []) do
     headers =
-      []
+      Keyword.get(opts, :stored_headers, %{})
+      |> Enum.to_list()
       |> maybe_add("content-type", Keyword.get(opts, :content_type))
       |> Enum.concat(Keyword.get(opts, :user_meta, []) |> Enum.map(fn {k, v} ->
         {"x-amz-meta-" <> to_string(k), to_string(v)}
@@ -249,7 +250,25 @@ defmodule Kafun.Migrate do
     with {:ok, body, headers} <- get_object(src, src_bucket, key) do
       ct = src_meta.content_type || hdr(headers, "content-type")
       user_meta = collect_x_amz_meta(headers)
-      put_object(dst, dst_bucket, key, body, content_type: ct, user_meta: user_meta)
+
+      put_object(dst, dst_bucket, key, body,
+        content_type: ct,
+        user_meta: user_meta,
+        stored_headers: source_stored_headers(headers)
+      )
+    end
+  end
+
+  # Cache-Control & co. as the source stored them (tame #1405). A kafun
+  # source answers Plug's default Cache-Control for objects that have none;
+  # copying it would record as deliberate what nobody set. Dropping it loses
+  # nothing — a kafun destination answers that same default.
+  @plug_default_cache_control "max-age=0, private, must-revalidate"
+
+  defp source_stored_headers(headers) do
+    case Kafun.ObjectHeaders.collect(headers) do
+      %{"cache-control" => @plug_default_cache_control} = h -> Map.delete(h, "cache-control")
+      h -> h
     end
   end
 
@@ -284,6 +303,12 @@ defmodule Kafun.Migrate do
       headers: signed_headers,
       body: body,
       decode_body: false,
+      # Byte-exact: Req otherwise asks for compression and decompresses
+      # `Content-Encoding: gzip` bodies on the way in, so a gzip-stored
+      # object arrived as different bytes (ETag never matched, so every run
+      # re-copied it) and could not be stored under its real encoding.
+      raw: true,
+      compressed: false,
       retry: false,
       receive_timeout: 60_000
     ]

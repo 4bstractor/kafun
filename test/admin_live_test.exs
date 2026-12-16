@@ -143,6 +143,92 @@ defmodule KafunAdminLiveTest do
       assert Enum.map(keys, & &1.key) |> Enum.sort() == ["batch-1.bin", "batch-2.bin"]
     end
   end
+  describe "ObjectLive keeps stored headers (tame #1405)" do
+    @immutable "public, max-age=31536000, immutable"
+
+    setup do
+      root = Application.get_env(:kafun, :root)
+      path = Kafun.Storage.blob_path(root, "upbucket", "albums/a.webp")
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, "webp")
+
+      :ok =
+        Index.put("upbucket", "albums/a.webp", 4, "e", "image/webp", 0, %{"src" => "biwa"},
+          %{"cache-control" => @immutable})
+
+      :ok
+    end
+
+    test "the detail page shows Cache-Control" do
+      {:ok, _lv, html} = live(build_conn(), "/buckets/upbucket/albums/a.webp")
+      assert html =~ "Cache-Control"
+      assert html =~ @immutable
+    end
+
+    test "editing metadata does not drop it" do
+      {:ok, lv, _html} = live(build_conn(), "/buckets/upbucket/albums/a.webp")
+      render_click(lv, "edit", %{"mode" => "meta"})
+
+      lv
+      |> form("form[phx-submit=save_meta]", %{"content_type" => "image/png", "meta_text" => "src: edited"})
+      |> render_submit()
+
+      assert {:ok, %{content_type: "image/png", meta: %{"src" => "edited"}, headers: headers}} =
+               Index.get("upbucket", "albums/a.webp")
+
+      assert headers == %{"cache-control" => @immutable}
+    end
+
+    test "renaming does not drop it" do
+      {:ok, lv, _html} = live(build_conn(), "/buckets/upbucket/albums/a.webp")
+      render_click(lv, "edit", %{"mode" => "rename"})
+
+      lv
+      |> form("form[phx-submit=save_rename]", %{"new_key" => "albums/b.webp"})
+      |> render_submit()
+
+      assert :not_found = Index.get("upbucket", "albums/a.webp")
+      assert {:ok, %{headers: %{"cache-control" => @immutable}}} = Index.get("upbucket", "albums/b.webp")
+    end
+  end
+
+  describe "BucketLive grant form (tame #1405)" do
+    setup do
+      :ok = Index.create_access_key("OSKVNZLIEXBWI86XP6RG", "s1", "")
+      :ok = Index.create_access_key("OSKVAAAAAAAAAAAXP6RG", "s2", "")
+      :ok
+    end
+
+    defp grant(lv, key_id, perm) do
+      lv
+      |> form("form[phx-submit=add_grant]", %{"access_key_id" => key_id, "permission" => perm})
+      |> render_submit()
+    end
+
+    test "keys are listed by full id, so two lookalikes are distinguishable" do
+      {:ok, _lv, html} = live(build_conn(), "/buckets/upbucket")
+      # The visible option text, not just the value attribute.
+      for id <- ["OSKVNZLIEXBWI86XP6RG", "OSKVAAAAAAAAAAAXP6RG"] do
+        assert html =~ ~r/<option value="#{id}">\s*#{id}/
+      end
+    end
+
+    test "there is no default permission; submitting without one grants nothing" do
+      {:ok, lv, _html} = live(build_conn(), "/buckets/upbucket")
+      assert grant(lv, "OSKVNZLIEXBWI86XP6RG", "") =~ "pick a permission"
+      assert Index.list_bucket_grants("upbucket") == []
+    end
+
+    test "re-granting says what it replaced, and the menu shows the existing grant" do
+      {:ok, lv, _html} = live(build_conn(), "/buckets/upbucket")
+      assert grant(lv, "OSKVNZLIEXBWI86XP6RG", "write") =~ "granted write on upbucket"
+
+      html = grant(lv, "OSKVNZLIEXBWI86XP6RG", "read")
+      assert html =~ "changed OSKVNZLIEXBWI86XP6RG on upbucket from write to read"
+      assert html =~ "OSKVNZLIEXBWI86XP6RG (has read)"
+    end
+  end
+
   describe "admin login" do
     alias Kafun.Admin.Accounts
 

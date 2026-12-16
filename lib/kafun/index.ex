@@ -19,10 +19,18 @@ defmodule Kafun.Index do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: @name)
 
+  @doc """
+  Write an object's index row. `meta` is `x-amz-meta-*` user metadata;
+  `headers` is the stored standard-header set (`Kafun.ObjectHeaders`).
+
+  A put REPLACES the row, `headers` included — as an S3 PUT does. A caller
+  rewriting an existing object's row (a metadata edit, a rename) must pass
+  the current `headers` through, or they are dropped.
+  """
   @spec put(String.t(), String.t(), non_neg_integer(), String.t(), String.t() | nil, integer(),
-            %{optional(String.t()) => String.t()}) :: :ok
-  def put(bucket, key, size, etag, content_type, mtime, meta \\ %{}) do
-    GenServer.call(@name, {:put, bucket, key, size, etag, content_type, mtime, meta})
+            %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) :: :ok
+  def put(bucket, key, size, etag, content_type, mtime, meta \\ %{}, headers \\ %{}) do
+    GenServer.call(@name, {:put, bucket, key, size, etag, content_type, mtime, meta, headers})
   end
 
   @spec get(String.t(), String.t()) ::
@@ -32,7 +40,8 @@ defmodule Kafun.Index do
              etag: String.t(),
              content_type: String.t() | nil,
              mtime: integer(),
-             meta: %{optional(String.t()) => String.t()}
+             meta: %{optional(String.t()) => String.t()},
+             headers: Kafun.ObjectHeaders.t()
            }}
           | :not_found
   def get(bucket, key), do: GenServer.call(@name, {:get, bucket, key})
@@ -94,9 +103,9 @@ defmodule Kafun.Index do
   def list(bucket, opts \\ []), do: GenServer.call(@name, {:list, bucket, opts})
 
   @spec init_upload(String.t(), String.t(), String.t(), String.t() | nil,
-                    %{optional(String.t()) => String.t()}) :: :ok
-  def init_upload(upload_id, bucket, key, content_type, meta \\ %{}) do
-    GenServer.call(@name, {:init_upload, upload_id, bucket, key, content_type, meta})
+                    %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) :: :ok
+  def init_upload(upload_id, bucket, key, content_type, meta \\ %{}, headers \\ %{}) do
+    GenServer.call(@name, {:init_upload, upload_id, bucket, key, content_type, meta, headers})
   end
 
   @spec get_upload(String.t()) ::
@@ -105,7 +114,8 @@ defmodule Kafun.Index do
              bucket: String.t(),
              key: String.t(),
              content_type: String.t() | nil,
-             meta: %{optional(String.t()) => String.t()}
+             meta: %{optional(String.t()) => String.t()},
+             headers: Kafun.ObjectHeaders.t()
            }}
           | :not_found
   def get_upload(upload_id), do: GenServer.call(@name, {:get_upload, upload_id})
@@ -359,6 +369,7 @@ defmodule Kafun.Index do
         content_type TEXT,
         mtime        INTEGER NOT NULL,
         meta         TEXT NOT NULL DEFAULT '{}',
+        headers      TEXT NOT NULL DEFAULT '{}',
         PRIMARY KEY (bucket, key)
       ) WITHOUT ROWID
       """)
@@ -414,7 +425,8 @@ defmodule Kafun.Index do
         key          TEXT NOT NULL,
         content_type TEXT,
         initiated_at INTEGER NOT NULL,
-        meta         TEXT NOT NULL DEFAULT '{}'
+        meta         TEXT NOT NULL DEFAULT '{}',
+        headers      TEXT NOT NULL DEFAULT '{}'
       ) WITHOUT ROWID
       """)
 
@@ -437,7 +449,9 @@ defmodule Kafun.Index do
         "ALTER TABLE objects ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE uploads ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE buckets ADD COLUMN public_read INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE access_keys ADD COLUMN admin_ui INTEGER NOT NULL DEFAULT 0"
+        "ALTER TABLE access_keys ADD COLUMN admin_ui INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE objects ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE uploads ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'"
       ],
       fn sql ->
         case Sqlite3.execute(conn, sql) do
@@ -468,18 +482,19 @@ defmodule Kafun.Index do
     %{
       put:
         prep(conn, """
-        INSERT INTO objects (bucket, key, size, etag, content_type, mtime, meta)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO objects (bucket, key, size, etag, content_type, mtime, meta, headers)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (bucket, key) DO UPDATE SET
           size = excluded.size,
           etag = excluded.etag,
           content_type = excluded.content_type,
           mtime = excluded.mtime,
-          meta = excluded.meta
+          meta = excluded.meta,
+          headers = excluded.headers
         """),
       get:
         prep(conn, """
-        SELECT size, etag, content_type, mtime, meta FROM objects
+        SELECT size, etag, content_type, mtime, meta, headers FROM objects
         WHERE bucket = ? AND key = ?
         """),
       delete: prep(conn, "DELETE FROM objects WHERE bucket = ? AND key = ?"),
@@ -589,12 +604,12 @@ defmodule Kafun.Index do
         """),
       init_upload:
         prep(conn, """
-        INSERT INTO uploads (upload_id, bucket, key, content_type, initiated_at, meta)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO uploads (upload_id, bucket, key, content_type, initiated_at, meta, headers)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """),
       get_upload:
         prep(conn, """
-        SELECT bucket, key, content_type, meta FROM uploads WHERE upload_id = ?
+        SELECT bucket, key, content_type, meta, headers FROM uploads WHERE upload_id = ?
         """),
       record_part:
         prep(conn, """
@@ -649,15 +664,15 @@ defmodule Kafun.Index do
   end
 
   @impl true
-  def handle_call({:put, b, k, sz, etag, ct, mt, meta}, _from, state) do
-    run(state, :put, [b, k, sz, etag, ct, mt, encode_meta(meta)])
+  def handle_call({:put, b, k, sz, etag, ct, mt, meta, headers}, _from, state) do
+    run(state, :put, [b, k, sz, etag, ct, mt, encode_meta(meta), encode_meta(headers)])
     ensure_bucket_inline(state, b)
     {:reply, :ok, state}
   end
 
   def handle_call({:get, b, k}, _from, state) do
     case fetch_one(state, :get, [b, k]) do
-      [size, etag, ct, mtime, meta_json] ->
+      [size, etag, ct, mtime, meta_json, headers_json] ->
         {:reply,
          {:ok,
           %{
@@ -665,7 +680,8 @@ defmodule Kafun.Index do
             etag: etag,
             content_type: ct,
             mtime: mtime,
-            meta: decode_meta(meta_json)
+            meta: decode_meta(meta_json),
+            headers: decode_meta(headers_json)
           }}, state}
 
       nil ->
@@ -962,16 +978,25 @@ defmodule Kafun.Index do
     {:reply, result, state}
   end
 
-  def handle_call({:init_upload, id, b, k, ct, meta}, _from, state) do
-    run(state, :init_upload, [id, b, k, ct, System.system_time(:second), encode_meta(meta)])
+  def handle_call({:init_upload, id, b, k, ct, meta, headers}, _from, state) do
+    run(state, :init_upload, [
+      id, b, k, ct, System.system_time(:second), encode_meta(meta), encode_meta(headers)
+    ])
     {:reply, :ok, state}
   end
 
   def handle_call({:get_upload, id}, _from, state) do
     case fetch_one(state, :get_upload, [id]) do
-      [b, k, ct, meta_json] ->
+      [b, k, ct, meta_json, headers_json] ->
         {:reply,
-         {:ok, %{bucket: b, key: k, content_type: ct, meta: decode_meta(meta_json)}}, state}
+         {:ok,
+          %{
+            bucket: b,
+            key: k,
+            content_type: ct,
+            meta: decode_meta(meta_json),
+            headers: decode_meta(headers_json)
+          }}, state}
 
       nil ->
         {:reply, :not_found, state}
