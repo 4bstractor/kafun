@@ -150,7 +150,7 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 **Admin UI.** A Phoenix endpoint on a separate port (`KAFUN_ADMIN_PORT`, default 8334) serves the operator dashboard. Six LiveViews:
 
 - `BucketsLive` — list with object-count + total-size aggregations from `Index.bucket_stats/0`, public-read badges, inline create/delete.
-- `BucketLive` — paginated browser using the existing delimiter-aware listing, with breadcrumbs, per-row delete, drag-and-drop upload, and an embedded **Permissions panel** (public-read toggle + per-key grants table + add-grant form pulling from `KeysLive`'s active-keys list).
+- `BucketLive` — paginated browser using the existing delimiter-aware listing (100 rows a page; the page is `?after=<continuation token>` in the URL, and the socket keeps earlier pages' cursors for Previous), with breadcrumbs, per-row delete, drag-and-drop upload, and an embedded **Permissions panel** (public-read toggle + per-key grants table + add-grant form pulling from `KeysLive`'s active-keys list).
 - `ObjectLive` — inline image preview, metadata view, edit-content-type-and-meta form, rename, delete, share link. Preview and download both go out as *presigned* URLs from `Kafun.Admin.Signing` (previews at 15 min); the share-link menu offers 15 m / 1 h / 24 h / 7 d and names the key that signed, since rotating that key is the only way to revoke the link early. `KAFUN_PUBLIC_S3_URL` is the env-driven base and must match the `Host` the browser sends.
 - `UploadsLive` — cross-bucket in-flight multiparts via `Index.list_all_uploads/0`, with abort.
 - `StatusLive` — GC `Kafun.GC.status/0` + telemetry counters attached per-LV-process and detached on terminate.
@@ -225,7 +225,7 @@ Status as of v0.4.2 (2026-07-05): the original roadmap is done and live-verified
 
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
-- Functional gaps: pagination on bucket browser (currently capped at 100/prefix), bulk select + delete, sortable columns, search-keys-within-a-bucket, folder rename / prefix move. (Batched drag-and-drop upload + skip reporting: done in v0.4.x.)
+- Functional gaps: bulk select + delete, sortable columns, search-keys-within-a-bucket, folder rename / prefix move. (Batched drag-and-drop upload + skip reporting: done in v0.4.x. Bucket-browser pagination: done in v0.7.1.)
 - Image-aware: grid view for image-heavy buckets, lightbox with arrow-key nav, side-by-side compare, EXIF in object detail, derived-thumbnail caching.
 
 **Smaller follow-ups:**
