@@ -291,9 +291,10 @@ defmodule KafunAdminLiveTest do
       next(lv)
       page3 = assert_patch(lv)
 
-      # Page 2 is still known exactly: it is page 1's "next".
+      # A fresh mount knows no history, even for page 2.
       {:ok, _, html} = live(build_conn(), page2)
-      assert hd(keys_on(html)) == "k100" and html =~ "Page 2" and html =~ "← Previous"
+      assert hd(keys_on(html)) == "k100" and html =~ "First page"
+      refute html =~ "Page 2"
 
       # Page 3's predecessors are not, so no page number and no Previous.
       {:ok, _, html} = live(build_conn(), page3)
@@ -301,6 +302,23 @@ defmodule KafunAdminLiveTest do
       assert html =~ "First page"
       refute html =~ "← Previous"
       refute html =~ "Page 3"
+    end
+
+    test "reloading a later page inside a folder does not call it page 1" do
+      for i <- 0..249 do
+        :ok = Index.put("upbucket", "std/f" <> String.pad_leading("#{i}", 3, "0"), 1, "e", nil, 0)
+      end
+
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?prefix=std%2F")
+      lv |> element("a", "Next →") |> render_click()
+      page2 = assert_patch(lv)
+
+      # A reload, or a pasted link: a fresh mount straight onto page 2.
+      {:ok, _, html} = live(build_conn(), page2)
+      assert html =~ "std/f100"
+      assert html =~ "First page"
+      refute html =~ "← Previous"
+      refute html =~ "Page 1"
     end
 
     test "deleting on page 2 stays on page 2" do
