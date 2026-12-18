@@ -32,7 +32,10 @@ defmodule Kafun.Admin.BucketLive do
           wave_pending: nil,
           cursor: nil,
           next_cursor: nil,
-          back: []
+          back: [],
+          entries: [],
+          common_prefixes: [],
+          truncated: false
         )
         |> allow_upload(:files,
           accept: :any,
@@ -41,7 +44,6 @@ defmodule Kafun.Admin.BucketLive do
           auto_upload: true,
           progress: &handle_progress/3
         )
-        |> load_page("")
         |> load_perms()
 
       {:ok, socket}
@@ -77,10 +79,17 @@ defmodule Kafun.Admin.BucketLive do
   #   * new folder, or page 1           → empty
   #   * a cursor already in the list    → a step back (button or browser): truncate
   #   * the page we said came next      → a step forward: append where we were
-  #   * anything else (a pasted link)   → :unknown; offer "First page" instead
+  #   * anything else — a pasted link, a reload, or arriving in a folder
+  #     already past its page 1 — → :unknown; offer "First page" instead
+  #
+  # A fresh mount has listed nothing yet (mount leaves that to handle_params,
+  # which knows the URL's prefix), so a reload of any later page is :unknown.
+  # Listing the bucket root in mount used to make a reload of page 3 inside
+  # a folder look like a new folder visit, i.e. page 1.
   defp back_stack(assigns, prefix, cursor) do
     cond do
-      cursor == nil or prefix != assigns.prefix -> []
+      cursor == nil -> []
+      prefix != assigns.prefix -> :unknown
       is_list(assigns.back) and cursor in assigns.back ->
         Enum.take_while(assigns.back, &(&1 != cursor))
 
