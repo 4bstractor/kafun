@@ -374,6 +374,18 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "confirmation prompts" do
+    # data-confirm is only an attribute; phoenix_html.js is what acts on it.
+    # LiveViewTest clicks straight through either way, so check the page
+    # really loads the script, ahead of LiveView's own click handler.
+    test "the layout loads the script that implements data-confirm" do
+      html = build_conn() |> get("/buckets") |> html_response(200)
+      scripts = Regex.scan(~r|src="(/assets/[^"?]+)|, html, capture: :all_but_first) |> List.flatten()
+      assert scripts == ~w(/assets/phoenix.js /assets/phoenix_html.js /assets/phoenix_live_view.js)
+      assert build_conn() |> get("/assets/phoenix_html.js") |> response(200) =~ "data-confirm"
+    end
+  end
+
   describe "BucketLive row labels" do
     test "a folder with a non-ASCII name does not eat the start of its keys" do
       :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)

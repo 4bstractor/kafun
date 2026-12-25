@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Destructive buttons in the admin UI ask before acting.** The
+  confirmation text was on every button, but the script that shows it was
+  never loaded, so deleting an object or bucket, revoking or rotating a
+  key, removing a grant, deleting a user and aborting an upload all ran on
+  the first click.
 - **Names inside a folder with a non-ASCII name are shown in full.** The
   admin bucket browser cut one character off the start of every row for
   each extra byte in the folder's name (`photo.png` under `écran/` showed
