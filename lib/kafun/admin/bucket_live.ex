@@ -106,10 +106,7 @@ defmodule Kafun.Admin.BucketLive do
     :ok = Storage.delete(root(), socket.assigns.bucket, key)
     :ok = Index.delete(socket.assigns.bucket, key)
 
-    {:noreply,
-     socket
-     |> assign(notice: {:info, "deleted #{key}"})
-     |> load_page(socket.assigns.prefix)}
+    {:noreply, socket |> assign(notice: {:info, "deleted #{key}"}) |> reload_after_delete()}
   end
 
   def handle_event("set-upload-prefix", %{"upload_prefix" => p}, socket) do
@@ -504,6 +501,20 @@ defmodule Kafun.Admin.BucketLive do
       truncated: truncated?,
       next_cursor: if(truncated?, do: next)
     )
+  end
+
+  # Deleting the last rows of the last page would strand the operator on an
+  # empty one: step back a page, or to the first if we don't know the way.
+  defp reload_after_delete(socket) do
+    socket = load_page(socket, socket.assigns.prefix)
+    %{bucket: bucket, prefix: prefix, cursor: cursor, back: back} = socket.assigns
+
+    if cursor != nil and socket.assigns.entries == [] and socket.assigns.common_prefixes == [] do
+      previous = if is_list(back), do: List.last(back)
+      push_patch(socket, to: page_path(bucket, prefix, previous))
+    else
+      socket
+    end
   end
 
   defp page_path(bucket, prefix, nil), do: listing_path(bucket, prefix, %{})

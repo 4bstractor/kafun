@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admin bucket browser cut one character off the start of every row for
   each extra byte in the folder's name (`photo.png` under `écran/` showed
   as `hoto.png`). Only the label was wrong; links and deletes were not.
+- **Deleting everything on the last page goes back a page** instead of
+  leaving an empty table.
 
 ## [0.7.2] — 2026-12-18
 

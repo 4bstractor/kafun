@@ -331,6 +331,30 @@ defmodule KafunAdminLiveTest do
       refute "k150" in keys_on(html)
     end
 
+    test "deleting the only row of the last page steps back a page" do
+      :ok = Index.put("upbucket", "k250", 1, "e", nil, 0)
+      for i <- 200..249, do: :ok = Index.delete("upbucket", "k#{i}")
+
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      next(lv)
+      assert_patch(lv)
+      next(lv)
+      page3 = assert_patch(lv)
+
+      lv |> element(~s{button[phx-value-key="k250"]}) |> render_click()
+      html = render(lv)
+      assert hd(keys_on(html)) == "k100"
+      assert html =~ "Page 2" and html =~ "deleted k250"
+      refute html =~ "Next →"
+
+      # Same, but arriving by link, so the previous page is unknown.
+      :ok = Index.put("upbucket", "k250", 1, "e", nil, 0)
+      {:ok, lv, _} = live(build_conn(), page3)
+      lv |> element(~s{button[phx-value-key="k250"]}) |> render_click()
+      html = render(lv)
+      assert hd(keys_on(html)) == "k000" and html =~ "Page 1"
+    end
+
     test "folders page too, and a folder resets to its own page 1" do
       for i <- 0..149 do
         :ok = Index.put("upbucket", "dir" <> String.pad_leading("#{i}", 3, "0") <> "/x", 1, "e", nil, 0)
