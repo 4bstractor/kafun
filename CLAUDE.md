@@ -215,13 +215,14 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 
 ## Roadmap
 
-Status as of v0.9.0 (2026-12-25): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
+Status as of v0.10.0 (2026-12-25): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
 - v0.2.1–v0.4.2: public release Phase 1, Vault encryption at rest, batched admin uploads.
 - v0.5.0–v0.6.1: presigned URLs, admin login accounts, and the end of the unverified (empty-secret) mode.
 - v0.6.2–v0.6.3: keys that need escaping work from real S3 clients, for both signatures and listings.
 - v0.7.0–v0.7.2: stored `Cache-Control` and the other standard headers, a safer grant form, bucket-browser pagination.
 - v0.8.0: bulk select + delete, and confirmation prompts that actually appear (`data-confirm` needs `phoenix_html.js`, which the layout had never loaded).
 - v0.9.0: key search in the bucket browser.
+- v0.10.0: default `Cache-Control` per bucket, the presigned URL guide, and a clear error for SigV2.
 
 Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
