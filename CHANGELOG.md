@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A guide to presigned URLs**, [docs/presigned-urls.md](./docs/presigned-urls.md):
+  creating and using them, limiting what the uploader can do, large
+  files, and what each error means.
+
+### Changed
+
+- **A request signed with the old SigV2 scheme now gets an error that says
+  so.** boto3 presigns with SigV2 unless told otherwise, and kafun answered
+  "request is not authenticated". It is now `400 InvalidRequest` naming the
+  setting to change, as on AWS. SigV2 itself is still not supported.
+
 ## [0.9.0] — 2026-12-25
 
 ### Added
