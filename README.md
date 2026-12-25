@@ -92,6 +92,7 @@ LiveView dashboard:
 - Bucket browser with paginated listing, drag-and-drop upload,
   inline preview, rename, delete. Key search, sortable columns, and
   whole-folder rename, move and delete.
+- Image grid with a full-screen, keyboard-driven viewer.
 - Per-bucket permissions panel: public-read toggle + per-key grants.
 - Access-key management: generate, revoke, rotate secret, edit
   description.

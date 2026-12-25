@@ -738,6 +738,81 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive grid view (tame #97, #98)" do
+    setup do
+      for k <- ["cat.PNG", "a b+c.webp", "notes.txt", "clip.mp4", "sub/deep.jpg"],
+          do: :ok = Index.put("upbucket", k, 10, "e", nil, 0)
+
+      previous = Application.get_env(:kafun, :auth_disabled?)
+      on_exit(fn -> Application.put_env(:kafun, :auth_disabled?, previous) end)
+      :ok
+    end
+
+    defp sources(html), do: Regex.scan(~r|<img data-lazy="([^"]+)"|, html, capture: :all_but_first) |> List.flatten()
+
+    test "images are shown, folders and other files get an icon, and the switch keeps the view" do
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket")
+      assert sources(html) == []
+
+      html = lv |> element(".view-switch a", "Grid") |> render_click()
+      assert_patch(lv, "/buckets/upbucket?view=grid")
+      assert [one, two] = sources(html)
+      assert one =~ "/upbucket/a%20b%2Bc.webp" and two =~ "/upbucket/cat.PNG"
+      assert has_element?(lv, "#lightbox")
+      assert has_element?(lv, ".tile .thumb-icon", "🎬")
+      assert has_element?(lv, ".tile .thumb-icon", "📄")
+
+      # Into a folder, still a grid.
+      html = lv |> element("a.tile-folder", "sub/") |> render_click()
+      assert [deep] = sources(html)
+      assert deep =~ "/upbucket/sub/deep.jpg"
+      html = lv |> element(".view-switch a", "List") |> render_click()
+      assert sources(html) == []
+    end
+
+    test "selecting, deleting and sorting work as in the list" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?view=grid")
+      assert lv |> element("#select-all") |> render_change(%{"all" => "on"}) =~ "4 of 4"
+      lv |> form("#objects-form") |> render_change(%{"keys" => ["cat.PNG"]})
+      assert has_element?(lv, ".tile-selected", "cat.PNG")
+      assert lv |> element("button", "Delete selected") |> render_click() =~ "deleted cat.PNG"
+
+      lv |> element(".grid-sort a", "Size") |> render_click()
+      assert_patch(lv, "/buckets/upbucket?sort=size-desc&view=grid")
+    end
+
+    test "switching to the grid on page 2 stays on page 2, with Previous intact" do
+      for i <- 100..299, do: :ok = Index.put("upbucket", "p/#{i}.png", 1, "e", nil, 0)
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?prefix=p%2F")
+      next(lv)
+      html = lv |> element(".view-switch a", "Grid") |> render_click()
+      assert html =~ "Page 2" and html =~ "p/200.png"
+      assert prev(lv) =~ "p/100.png"
+    end
+
+    test "a private bucket gets signed links that work and don't change between loads" do
+      Application.put_env(:kafun, :auth_disabled?, false)
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket?view=grid")
+      assert sources(html) == [] and html =~ "No access key can sign"
+
+      :ok = Index.create_access_key("VIEWER", "viewer-secret", "")
+      :ok = Index.upsert_grant("VIEWER", "upbucket", :read)
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket?view=grid")
+      assert [url | _] = urls = sources(html)
+      refute html =~ "No access key can sign"
+
+      uri = url |> String.replace("&amp;", "&") |> URI.parse()
+      conn = Plug.Test.conn(:get, uri.path <> "?" <> uri.query)
+      host = if uri.port in [80, 443], do: uri.host, else: "#{uri.host}:#{uri.port}"
+      conn = %{conn | req_headers: [{"host", host}]}
+      assert Kafun.Auth.authorize(conn, action: :read, bucket: "upbucket") == :ok
+
+      # Unless the hour turned over in between.
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket?view=grid")
+      if System.system_time(:second) |> rem(3600) > 5, do: assert(sources(html) == urls)
+    end
+  end
+
   describe "BucketLive row labels" do
     test "a folder with a non-ASCII name does not eat the start of its keys" do
       :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)

@@ -9,6 +9,7 @@ defmodule Kafun.Admin.BucketLive do
     statics: ~w(assets favicon.ico favicon.png)
 
   alias Kafun.{FolderJob, Index, S3XML, Storage}
+  alias Kafun.Admin.Signing
 
   @page_size 100
 
@@ -22,6 +23,10 @@ defmodule Kafun.Admin.BucketLive do
     "modified-desc" => {:mtime, :desc},
     "modified-asc" => {:mtime, :asc}
   }
+
+  # What a browser can show in an <img>. By name, because listings don't carry
+  # the content type, and a wrong guess only costs a broken tile.
+  @image_exts ~w(.png .jpg .jpeg .gif .webp .avif .svg .bmp .ico)
 
   @impl true
   def mount(%{"bucket" => bucket}, _session, socket) do
@@ -37,6 +42,9 @@ defmodule Kafun.Admin.BucketLive do
           prefix: "",
           q: "",
           sort: "",
+          mode: "",
+          images: %{},
+          images_error: false,
           upload_prefix: "",
           notice: nil,
           page_size_label: @page_size,
@@ -75,6 +83,7 @@ defmodule Kafun.Admin.BucketLive do
     q = Map.get(params, "q", "")
     q = if is_binary(q), do: q, else: ""
     sort = if is_map_key(@sorts, params["sort"]), do: params["sort"], else: ""
+    mode = if params["view"] == "grid", do: "grid", else: ""
 
     # `after` is the same opaque token the S3 listing uses as its
     # continuation-token: the inclusive lower bound of this page. Living in
@@ -92,10 +101,10 @@ defmodule Kafun.Admin.BucketLive do
         # Searching or paging must not reset a destination typed by hand.
         if prefix == s.assigns.prefix, do: s, else: assign(s, upload_prefix: prefix, folder: nil)
       end)
-      |> assign(prefix: prefix, q: q, sort: sort, cursor: cursor)
+      |> assign(prefix: prefix, q: q, sort: sort, mode: mode, cursor: cursor)
       # What links are built from, on its own so that an upload's progress
       # ticks don't re-send every one of them.
-      |> assign(view: %{bucket: socket.assigns.bucket, prefix: prefix, q: q, sort: sort})
+      |> assign(view: %{bucket: socket.assigns.bucket, prefix: prefix, q: q, sort: sort, mode: mode})
       |> load_page(prefix)
 
     {:noreply, socket}
@@ -104,6 +113,7 @@ defmodule Kafun.Admin.BucketLive do
   # Cursors of the pages before this one, oldest first (`nil` = page 1), so
   # "Previous" is a plain link. Kept in step with every kind of move:
   #   * new folder, search or order, or page 1 → empty
+  #   * the page we are on              → no move (switching list/grid): keep
   #   * a cursor already in the list    → a step back (button or browser): truncate
   #   * the page we said came next      → a step forward: append where we were
   #   * anything else — a pasted link, a reload, or arriving in a folder,
@@ -117,6 +127,7 @@ defmodule Kafun.Admin.BucketLive do
     cond do
       cursor == nil -> []
       view != {assigns.prefix, assigns.q, assigns.sort} -> :unknown
+      cursor == assigns.cursor -> assigns.back
       is_list(assigns.back) and cursor in assigns.back ->
         Enum.take_while(assigns.back, &(&1 != cursor))
 
@@ -687,8 +698,24 @@ defmodule Kafun.Admin.BucketLive do
       truncated: truncated?,
       next_cursor: if(truncated?, do: next)
     )
+    |> load_images()
     |> select(socket.assigns.selected)
   end
+
+  # Made once per page load, not per render: ticking a box must not hand the
+  # browser a page of new URLs.
+  defp load_images(%{assigns: %{mode: "grid"} = assigns} = socket) do
+    keys = for e <- assigns.entries, image?(e.key), do: e.key
+
+    case Signing.image_urls(assigns.bucket, keys, identity: assigns[:current_identity]) do
+      {:ok, urls} -> assign(socket, images: urls, images_error: false)
+      {:error, :no_signing_key} -> assign(socket, images: %{}, images_error: keys != [])
+    end
+  end
+
+  defp load_images(socket), do: assign(socket, images: %{}, images_error: false)
+
+  defp image?(key), do: String.downcase(Path.extname(key)) in @image_exts
 
   defp folder?(row), do: Map.get(row, :folder?, false)
 
@@ -726,13 +753,14 @@ defmodule Kafun.Admin.BucketLive do
   # A link to this view with some of it changed. The page is the one thing
   # not carried over: a cursor means nothing in another folder or order.
   defp view_path(assigns, changes) do
-    view = assigns |> Map.take([:prefix, :q, :sort]) |> Map.put(:cursor, nil) |> Map.merge(Map.new(changes))
+    view = assigns |> Map.take([:prefix, :q, :sort, :mode]) |> Map.put(:cursor, nil) |> Map.merge(Map.new(changes))
 
     params =
       for {k, v} <- [
             prefix: view.prefix,
             q: view.q,
             sort: view.sort,
+            view: view.mode,
             after: view.cursor && S3XML.token_encode(view.cursor)
           ],
           v not in [nil, ""],
@@ -763,6 +791,19 @@ defmodule Kafun.Admin.BucketLive do
 
   attr :column, :atom, required: true
   attr :view, :map, required: true
+  slot :inner_block, required: true
+
+  defp sort_link(assigns) do
+    assigns = assign(assigns, dir: sort_direction(assigns.view.sort, assigns.column))
+
+    ~H"""
+    <.link patch={view_path(@view, sort: next_sort(@view.sort, @column))}
+           class={["sort-link", @dir && "active"]}>{render_slot(@inner_block)}{%{asc: " ▲", desc: " ▼"}[@dir]}</.link>
+    """
+  end
+
+  attr :column, :atom, required: true
+  attr :view, :map, required: true
   attr :class, :string, default: nil
   slot :inner_block, required: true
 
@@ -772,7 +813,7 @@ defmodule Kafun.Admin.BucketLive do
     ~H"""
     <th class={["sortable", @class]}
         aria-sort={%{asc: "ascending", desc: "descending"}[@dir]}>
-      <.link patch={view_path(@view, sort: next_sort(@view.sort, @column))}>{render_slot(@inner_block)}{%{asc: " ▲", desc: " ▼"}[@dir]}</.link>
+      <.sort_link column={@column} view={@view}>{render_slot(@inner_block)}</.sort_link>
     </th>
     """
   end
@@ -782,6 +823,21 @@ defmodule Kafun.Admin.BucketLive do
 
   defp files(1), do: "1 file"
   defp files(n), do: "#{n} files"
+
+  attr :entries, :list, required: true
+  attr :selected, :any, required: true
+
+  defp select_all(assigns) do
+    ~H"""
+    <input type="checkbox" id="select-all" name="all" phx-change="select-all"
+           checked={@entries != [] and MapSet.size(@selected) == length(@entries)}
+           aria-label="Select every object on this page" />
+    """
+  end
+
+  defp file_icon(key) do
+    if String.downcase(Path.extname(key)) in ~w(.mp4 .webm .mkv .mov), do: "🎬", else: "📄"
+  end
 
   attr :job, :map, required: true
   attr :view, :map, required: true
@@ -1007,6 +1063,10 @@ defmodule Kafun.Admin.BucketLive do
              aria-label="Search keys"
              placeholder={if @prefix == "", do: "Search keys in this bucket", else: "Search keys under #{@prefix}"} />
       <.link :if={@q != ""} class="btn" patch={view_path(@view, q: "")}>Clear</.link>
+      <span class="view-switch">
+        <.link class={["btn", @mode == "" && "active"]} patch={view_path(@view, mode: "", cursor: @cursor)}>List</.link>
+        <.link class={["btn", @mode == "grid" && "active"]} patch={view_path(@view, mode: "grid", cursor: @cursor)}>Grid</.link>
+      </span>
     </form>
 
     <%= if @rows == [] and @cursor == nil do %>
@@ -1016,6 +1076,7 @@ defmodule Kafun.Admin.BucketLive do
     <% else %>
       <form id="objects-form" phx-change="select" phx-submit="select">
         <div :if={@entries != []} class="select-bar">
+          <.select_all :if={@mode == "grid"} entries={@entries} selected={@selected} />
           <button type="button" class="btn btn-danger" phx-click="delete-selected"
                   disabled={MapSet.size(@selected) == 0}
                   data-confirm={"Delete #{MapSet.size(@selected)} selected object(s) from #{@bucket}? This can't be undone."}>
@@ -1023,14 +1084,46 @@ defmodule Kafun.Admin.BucketLive do
           </button>
           <span>{MapSet.size(@selected)} of {length(@entries)} objects on this page selected</span>
         </div>
-        <table>
+        <div :if={@mode == "grid"} class="grid-sort">
+          Sort by
+          <.sort_link column={:name} view={@view}>Key</.sort_link>
+          <.sort_link column={:mtime} view={@view}>Modified</.sort_link>
+          <.sort_link column={:size} view={@view}>Size</.sort_link>
+        </div>
+        <p :if={@images_error} class="folder-error">
+          No access key can sign links for this bucket, so its images can't be shown. Give an active key
+          read access under Permissions.
+        </p>
+        <div :if={@mode == "grid"} id="gallery" class="grid" phx-hook="Gallery">
+          <%= for e <- @rows do %>
+            <.link :if={folder?(e)} class="tile tile-folder" patch={view_path(@view, prefix: e.key, q: "")}>
+              <span class="thumb thumb-icon">📁</span>
+              <span class="tile-name">{relative_label(e.key, @prefix)}</span>
+              <span class="tile-size">{if e.size, do: humanize_bytes(e.size)}</span>
+            </.link>
+            <div :if={not folder?(e)} class={["tile", MapSet.member?(@selected, e.key) && "tile-selected"]}>
+              <input type="checkbox" id={select_id(e.key)} name="keys[]" value={e.key}
+                     checked={MapSet.member?(@selected, e.key)} aria-label={"Select #{e.key}"} />
+              <%= if src = @images[e.key] do %>
+                <button type="button" class="thumb" id={"view-" <> select_id(e.key)} data-lightbox
+                        data-src={src} data-name={relative_label(e.key, @prefix)}
+                        data-size={humanize_bytes(e.size)} data-href={~p"/buckets/#{@bucket}/#{e.key}"}
+                        aria-label={"View #{e.key}"}>
+                  <img data-lazy={src} alt="" decoding="async" />
+                </button>
+              <% else %>
+                <.link class="thumb thumb-icon" navigate={~p"/buckets/#{@bucket}/#{e.key}"}>{file_icon(e.key)}</.link>
+              <% end %>
+              <.link class="tile-name" navigate={~p"/buckets/#{@bucket}/#{e.key}"} title={e.key}>{relative_label(e.key, @prefix)}</.link>
+              <span class="tile-size">{humanize_bytes(e.size)}</span>
+            </div>
+          <% end %>
+        </div>
+        <table :if={@mode == ""}>
           <thead>
             <tr>
               <th class="select">
-                <input :if={@entries != []} type="checkbox" id="select-all" name="all"
-                       phx-change="select-all"
-                       checked={@entries != [] and MapSet.size(@selected) == length(@entries)}
-                       aria-label="Select every object on this page" />
+                <.select_all :if={@entries != []} entries={@entries} selected={@selected} />
               </th>
               <.sort_header column={:name} view={@view}>Key</.sort_header>
               <.sort_header column={:mtime} view={@view}>Modified</.sort_header>
@@ -1072,12 +1165,25 @@ defmodule Kafun.Admin.BucketLive do
           </tbody>
         </table>
       </form>
+      <%!-- Filled in by the Gallery hook, which owns it: LiveView leaves it alone. --%>
+      <dialog :if={@mode == "grid"} id="lightbox" phx-update="ignore" aria-label="Image viewer">
+        <div class="lb-stage"><img alt="" /><p class="lb-error" hidden>This image couldn't be loaded. If the page has been open a while, reload it.</p></div>
+        <button type="button" class="lb-nav lb-prev" aria-label="Previous image">‹</button>
+        <button type="button" class="lb-nav lb-next" aria-label="Next image">›</button>
+        <div class="lb-bar">
+          <span class="lb-name"></span>
+          <span class="lb-info"></span>
+          <button type="button" class="btn lb-select" aria-pressed="false">Select (S)</button>
+          <a class="btn lb-details">Details</a>
+          <button type="button" class="btn lb-close">Close (Esc)</button>
+        </div>
+      </dialog>
       <%= if @truncated or @cursor != nil do %>
         <nav class="row pager" style="margin-top: 0.75rem; gap: 0.75rem; align-items: center;">
           <%= cond do %>
             <% @cursor == nil -> %>
             <% is_list(@back) -> %>
-              <.link class="btn" patch={view_path(@view, cursor: List.last(@back))}>← Previous</.link>
+              <.link class="btn" id="page-prev" patch={view_path(@view, cursor: List.last(@back))}>← Previous</.link>
             <% true -> %>
               <.link class="btn" patch={view_path(@view, [])}>⇤ First page</.link>
           <% end %>
@@ -1085,7 +1191,7 @@ defmodule Kafun.Admin.BucketLive do
             <%= if is_list(@back) do %>Page {length(@back) + 1} · <% end %>{@page_size_label} per page
           </span>
           <%= if @truncated do %>
-            <.link class="btn" patch={view_path(@view, cursor: @next_cursor)}>Next →</.link>
+            <.link class="btn" id="page-next" patch={view_path(@view, cursor: @next_cursor)}>Next →</.link>
           <% end %>
         </nav>
       <% end %>

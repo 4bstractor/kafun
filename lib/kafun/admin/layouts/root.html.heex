@@ -28,7 +28,7 @@
       th { color: #8b949e; font-weight: 500; background: #161b22; }
       th.num { text-align: right; }
       th.sortable a { color: inherit; white-space: nowrap; }
-      th.sortable a:hover, th[aria-sort] a { color: #e6edf3; }
+      th.sortable a:hover, th.sortable a.active { color: #e6edf3; }
       tbody tr:hover { background: #161b22; }
       td.num { text-align: right; font-variant-numeric: tabular-nums; }
       .select { width: 2.25rem; }
@@ -121,6 +121,38 @@
       .folder-bar { flex: 1; min-width: 120px; height: 8px; }
       .folder-error { color: #f85149; margin-top: 0.75rem; }
       .folder-note { color: #8b949e; font-size: 0.85rem; margin-bottom: 0; }
+      .view-switch { display: flex; gap: 0.25rem; margin-left: auto; }
+      .btn.active { background: #1f3a5b; border-color: #58a6ff; color: #e6edf3; }
+      .grid-sort { display: flex; gap: 1rem; padding: 0.25rem 0.75rem 0.75rem; color: #8b949e; font-size: 0.9rem; }
+      .grid-sort a { color: #8b949e; } .grid-sort a.active { color: #e6edf3; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 0.75rem; }
+      .tile { position: relative; display: flex; flex-direction: column; min-width: 0; padding: 0.4rem;
+              border: 1px solid #30363d; border-radius: 8px; background: #161b22; font-size: 0.85rem; }
+      .tile:hover { border-color: #8b949e; }
+      .tile-selected { border-color: #58a6ff; box-shadow: 0 0 0 1px #58a6ff; }
+      .tile > input { position: absolute; top: 0.7rem; left: 0.7rem; width: 1.15rem; height: 1.15rem;
+                      margin: 0; z-index: 1; cursor: pointer; }
+      .thumb { display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 1;
+               padding: 0; border: 0; border-radius: 5px; overflow: hidden; background: #0d1117; cursor: zoom-in; }
+      .thumb img { width: 100%; height: 100%; object-fit: cover; }
+      .thumb-icon { font-size: 3rem; cursor: pointer; } .thumb-icon:hover { text-decoration: none; }
+      .tile-name { margin-top: 0.4rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .tile-size { color: #8b949e; font-size: 0.78rem; min-height: 1.2em; }
+      #lightbox { width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; padding: 0;
+                  border: 0; background: rgba(1, 4, 9, 0.95); color: #e6edf3; }
+      #lightbox::backdrop { background: transparent; }
+      .lb-stage { position: absolute; inset: 0 0 3.5rem; display: flex; align-items: center; justify-content: center; }
+      .lb-stage img { max-width: 100%; max-height: 100%; object-fit: contain; transition: opacity 100ms; }
+      .lb-stage img.loading { opacity: 0.25; }
+      .lb-nav { position: absolute; top: calc(50% - 4rem); width: 3.5rem; height: 6rem; border: 0; font-size: 2.5rem;
+                background: rgba(13, 17, 23, 0.4); color: #e6edf3; cursor: pointer; border-radius: 8px; }
+      .lb-nav:hover { background: #30363d; } .lb-nav:disabled { visibility: hidden; }
+      .lb-prev { left: 0.5rem; } .lb-next { right: 0.5rem; }
+      .lb-bar { position: absolute; inset: auto 0 0; height: 3.5rem; display: flex; align-items: center;
+                gap: 0.75rem; padding: 0 1rem; background: #161b22; border-top: 1px solid #30363d; }
+      .lb-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .lb-info { color: #8b949e; margin-right: auto; white-space: nowrap; font-size: 0.85rem; }
+      .lb-bar .btn { white-space: nowrap; }
       .pill-public { color: #58a6ff; border-color: #1f3a5b;
                      background: #0d2440; margin-left: 0.5rem; }
       header .session { margin-left: auto; display: flex; align-items: center;
@@ -213,6 +245,120 @@
           }
         }
 
+        // The image viewer. It runs entirely in the browser, so the arrow keys
+        // don't wait on the server, and steps off the end of a page by
+        // following the page's own Next/Previous link.
+        const Gallery = {
+          mounted() {
+            this.box = document.getElementById("lightbox")
+            const $ = c => this.box.querySelector(c)
+            Object.assign(this, {img: $("img"), error: $(".lb-error"), name: $(".lb-name"), info: $(".lb-info"),
+              prev: $(".lb-prev"), next: $(".lb-next"), tick: $(".lb-select"), details: $(".lb-details")})
+
+            // These are full-size originals, a megabyte or more each, so load a
+            // tile only when it is nearly on screen. The browsers' own
+            // loading="lazy" fetches most of a page at once.
+            this.near = new IntersectionObserver(seen => {
+              for (const {isIntersecting, target} of seen) if (isIntersecting) {
+                target.src = target.dataset.lazy
+                this.near.unobserve(target)
+              }
+            }, {rootMargin: "300px"})
+            this.watch()
+
+            this.off = new AbortController()
+            const on = (el, ev, f) => el.addEventListener(ev, f, {signal: this.off.signal})
+            on(this.el, "click", e => {
+              const tile = e.target.closest("[data-lightbox]")
+              if (tile) this.show(tile)
+            })
+            on(this.prev, "click", () => this.step(-1))
+            on(this.next, "click", () => this.step(1))
+            on(this.tick, "click", () => this.toggle())
+            on($(".lb-close"), "click", () => this.box.close())
+            on($(".lb-stage"), "click", e => { if (e.target !== this.img) this.box.close() })
+            on(this.box, "keydown", e => {
+              if (e.ctrlKey || e.metaKey || e.altKey) return
+              const act = {ArrowLeft: () => this.step(-1), ArrowRight: () => this.step(1),
+                           s: () => this.toggle(), S: () => this.toggle()}[e.key]
+              if (act) { e.preventDefault(); act() }
+            })
+            on(this.box, "close", () => {
+              this.turning = null
+              this.img.removeAttribute("src")
+              const tile = this.tile()
+              if (tile) { tile.scrollIntoView({block: "nearest"}); tile.focus() }
+            })
+            on(this.img, "load", () => {
+              this.img.classList.remove("loading")
+              this.describe(`${this.img.naturalWidth} × ${this.img.naturalHeight}`)
+            })
+            on(this.img, "error", () => { this.img.hidden = true; this.error.hidden = false })
+          },
+          destroyed() { this.off.abort(); this.near.disconnect() },
+          watch() { this.el.querySelectorAll("img[data-lazy]:not([src])").forEach(img => this.near.observe(img)) },
+          updated() {
+            this.watch()
+            if (!this.box.open) return
+            const tiles = this.tiles()
+            // Judged by the tiles: the address only changes after this runs.
+            if (this.turning && (tiles[0] && tiles[0].id) !== this.turning.from) {
+              const tile = this.turning.by > 0 ? tiles[0] : tiles[tiles.length - 1]
+              this.turning = null
+              // A page with no images on it: nothing to show, so step out.
+              return tile ? this.show(tile) : this.box.close()
+            }
+            this.marks()
+          },
+          tiles() { return [...this.el.querySelectorAll("[data-lightbox]")] },
+          tile() { return this.current && document.getElementById(this.current) },
+          checkbox() { const t = this.tile(); return t && t.parentElement.querySelector("input[type=checkbox]") },
+          show(tile) {
+            const tiles = this.tiles(), i = tiles.indexOf(tile)
+            this.current = tile.id
+            this.warned = null
+            this.img.hidden = false
+            this.error.hidden = true
+            this.img.classList.add("loading")
+            this.img.src = tile.dataset.src
+            this.img.alt = this.name.textContent = tile.dataset.name
+            this.details.href = tile.dataset.href
+            this.where = `${i + 1} of ${tiles.length} on this page · ${tile.dataset.size}`
+            this.describe()
+            this.marks()
+            if (!this.box.open) this.box.showModal()
+            for (const near of [tiles[i + 1], tiles[i - 1]]) if (near) new Image().src = near.dataset.src
+          },
+          describe(size) { this.info.textContent = size ? `${this.where} · ${size}` : this.where },
+          marks() {
+            const tiles = this.tiles(), i = tiles.indexOf(this.tile()), box = this.checkbox()
+            this.prev.disabled = i <= 0 && !document.getElementById("page-prev")
+            this.next.disabled = i === tiles.length - 1 && !document.getElementById("page-next")
+            const ticked = !!(box && box.checked)
+            this.tick.textContent = ticked ? "✓ Selected (S)" : "Select (S)"
+            this.tick.classList.toggle("active", ticked)
+            this.tick.setAttribute("aria-pressed", ticked)
+          },
+          step(by) {
+            if (this.turning) return
+            const tiles = this.tiles(), to = tiles[tiles.indexOf(this.tile()) + by]
+            if (to) return this.show(to)
+            const link = document.getElementById(by > 0 ? "page-next" : "page-prev")
+            // Ticks belong to a page. Don't let an arrow key throw them away.
+            const ticked = this.el.querySelectorAll("input[type=checkbox]:checked").length
+            if (link && ticked && this.warned !== this.current) {
+              this.warned = this.current
+              this.info.textContent = `End of this page, with ${ticked} selected. Close to delete them, or press again to go on and untick them.`
+              return
+            }
+            if (link) { this.turning = {by, from: tiles[0].id}; link.click() }
+          },
+          toggle() {
+            const box = this.checkbox()
+            if (box) { box.click(); this.marks() }
+          }
+        }
+
         // LiveView never overwrites a focused input, so Back out of a search
         // would leave the old term sitting above an unfiltered list.
         window.addEventListener("popstate", () => {
@@ -222,7 +368,15 @@
 
         let liveSocket = new window.LiveView.LiveSocket("/live", window.Phoenix.Socket, {
           params: { _csrf_token: document.querySelector("meta[name='csrf-token']").content },
-          hooks: { BatchedUpload }
+          hooks: { BatchedUpload, Gallery },
+          dom: {
+            // The server never knows about a src the Gallery hook set. Keep it
+            // across patches, unless the tile now shows a different image.
+            onBeforeElUpdated(from, to) {
+              if (from.dataset.lazy && from.dataset.lazy === to.dataset.lazy && from.hasAttribute("src"))
+                to.setAttribute("src", from.getAttribute("src"))
+            }
+          }
         })
         liveSocket.connect()
         window.liveSocket = liveSocket

@@ -76,6 +76,39 @@ defmodule Kafun.Admin.Signing do
     end
   end
 
+  @thumb_window 3600
+
+  @doc """
+  URLs for a page of images: `%{key => url}`. The signing key is looked up
+  once, not per object.
+
+  Signed as of the start of the hour, so that reloading the page gives the
+  same URLs and the browser can use what it has cached. Each stays valid for
+  at least an hour.
+  """
+  @spec image_urls(String.t(), [String.t()], keyword()) ::
+          {:ok, %{String.t() => String.t()}} | {:error, :no_signing_key}
+  def image_urls(bucket, keys, opts \\ []) do
+    now = System.system_time(:second)
+    since = DateTime.from_unix!(now - rem(now, @thumb_window))
+
+    sign =
+      case signing_key(bucket, Keyword.get(opts, :identity)) do
+        {:ok, id, secret} ->
+          &SigV4.presign(:get, &1, access_key: id, secret_key: secret, expires_in: 2 * @thumb_window, now: since)
+
+        :unsigned ->
+          & &1
+
+        :error ->
+          nil
+      end
+
+    if sign,
+      do: {:ok, Map.new(keys, &{&1, sign.("#{public_base()}/#{bucket}/#{encode_key(&1)}")})},
+      else: {:error, :no_signing_key}
+  end
+
   @doc """
   Same as `object_url/3` but returns the bare URL on failure instead of an
   error, for the `<img src>` case where there is nothing useful to render
