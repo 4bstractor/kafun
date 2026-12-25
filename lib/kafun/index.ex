@@ -356,6 +356,26 @@ defmodule Kafun.Index do
   @spec bucket_public_read?(String.t()) :: boolean()
   def bucket_public_read?(bucket), do: GenServer.call(@name, {:bucket_public_read?, bucket})
 
+  @doc """
+  The `Cache-Control` served for objects in `bucket` that were stored with
+  neither `Cache-Control` nor `Expires`. `""` means none is set. Applied when
+  serving (`Kafun.ObjectHeaders.effective/1`), so a change covers objects
+  already in the bucket.
+  """
+  @spec bucket_default_cache_control(String.t()) :: String.t()
+  def bucket_default_cache_control(bucket),
+    do: GenServer.call(@name, {:bucket_default_cache_control, bucket})
+
+  @doc "Set it; `\"\"` clears it. Refuses a value that isn't valid `Cache-Control` syntax."
+  @spec set_bucket_default_cache_control(String.t(), String.t()) :: :ok | {:error, :invalid}
+  def set_bucket_default_cache_control(bucket, value) do
+    if value == "" or Kafun.ObjectHeaders.valid_cache_control?(value) do
+      GenServer.call(@name, {:set_bucket_default_cache_control, bucket, value})
+    else
+      {:error, :invalid}
+    end
+  end
+
   ## Server
 
   @impl true
@@ -397,7 +417,8 @@ defmodule Kafun.Index do
       CREATE TABLE IF NOT EXISTS buckets (
         name        TEXT PRIMARY KEY,
         created_at  INTEGER NOT NULL,
-        public_read INTEGER NOT NULL DEFAULT 0
+        public_read INTEGER NOT NULL DEFAULT 0,
+        default_cache_control TEXT NOT NULL DEFAULT ''
       ) WITHOUT ROWID
       """)
 
@@ -469,7 +490,8 @@ defmodule Kafun.Index do
         "ALTER TABLE buckets ADD COLUMN public_read INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE access_keys ADD COLUMN admin_ui INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE objects ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
-        "ALTER TABLE uploads ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'"
+        "ALTER TABLE uploads ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
+        "ALTER TABLE buckets ADD COLUMN default_cache_control TEXT NOT NULL DEFAULT ''"
       ],
       fn sql ->
         case Sqlite3.execute(conn, sql) do
@@ -512,8 +534,9 @@ defmodule Kafun.Index do
         """),
       get:
         prep(conn, """
-        SELECT size, etag, content_type, mtime, meta, headers FROM objects
-        WHERE bucket = ? AND key = ?
+        SELECT size, etag, content_type, mtime, meta, headers,
+               COALESCE((SELECT default_cache_control FROM buckets WHERE name = objects.bucket), '')
+        FROM objects WHERE bucket = ? AND key = ?
         """),
       delete: prep(conn, "DELETE FROM objects WHERE bucket = ? AND key = ?"),
       ensure_bucket:
@@ -532,6 +555,10 @@ defmodule Kafun.Index do
       bucket_has_objects: prep(conn, "SELECT 1 FROM objects WHERE bucket = ? LIMIT 1"),
       delete_bucket: prep(conn, "DELETE FROM buckets WHERE name = ?"),
       bucket_public_read: prep(conn, "SELECT public_read FROM buckets WHERE name = ? LIMIT 1"),
+      bucket_default_cache_control:
+        prep(conn, "SELECT default_cache_control FROM buckets WHERE name = ? LIMIT 1"),
+      set_bucket_default_cache_control:
+        prep(conn, "UPDATE buckets SET default_cache_control = ? WHERE name = ?"),
       set_bucket_public_read: prep(conn, "UPDATE buckets SET public_read = ? WHERE name = ?"),
       create_access_key:
         prep(conn, """
@@ -697,7 +724,7 @@ defmodule Kafun.Index do
 
   def handle_call({:get, b, k}, _from, state) do
     case fetch_one(state, :get, [b, k]) do
-      [size, etag, ct, mtime, meta_json, headers_json] ->
+      [size, etag, ct, mtime, meta_json, headers_json, default_cc] ->
         {:reply,
          {:ok,
           %{
@@ -706,7 +733,10 @@ defmodule Kafun.Index do
             content_type: ct,
             mtime: mtime,
             meta: decode_meta(meta_json),
-            headers: decode_meta(headers_json)
+            headers: decode_meta(headers_json),
+            # The bucket's, not the object's: kept out of `headers` so that
+            # callers copying a row's headers don't store it on the object.
+            default_cache_control: default_cc
           }}, state}
 
       nil ->
@@ -782,6 +812,21 @@ defmodule Kafun.Index do
       end
 
     {:reply, reply, state}
+  end
+
+  def handle_call({:bucket_default_cache_control, name}, _from, state) do
+    reply =
+      case fetch_one(state, :bucket_default_cache_control, [name]) do
+        [value] -> value
+        nil -> ""
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:set_bucket_default_cache_control, name, value}, _from, state) do
+    run(state, :set_bucket_default_cache_control, [value, name])
+    {:reply, :ok, state}
   end
 
   def handle_call({:set_bucket_public_read, name, public?}, _from, state) do

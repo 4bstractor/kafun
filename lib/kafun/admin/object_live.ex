@@ -215,6 +215,13 @@ defmodule Kafun.Admin.ObjectLive do
     end
   end
 
+  # Shown apart from the stored headers: it isn't the object's, and editing
+  # or renaming the object doesn't save it there.
+  defp bucket_cache_control(meta) do
+    effective = Kafun.ObjectHeaders.effective(meta)
+    if effective != Map.get(meta, :headers, %{}), do: effective["cache-control"]
+  end
+
   defp image?(%{content_type: "image/" <> _}, _), do: true
 
   defp image?(%{content_type: ct}, key) when ct in [nil, ""] do
@@ -321,6 +328,9 @@ defmodule Kafun.Admin.ObjectLive do
       <dt>Full key</dt><dd>{@key}</dd>
       <%= for {name, value} <- stored_headers(@meta) do %>
         <dt>{name}</dt><dd>{value}</dd>
+      <% end %>
+      <%= if cc = bucket_cache_control(@meta) do %>
+        <dt>Cache-Control</dt><dd>{cc} <span class="pill">bucket default</span></dd>
       <% end %>
     </dl>
 

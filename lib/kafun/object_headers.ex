@@ -45,6 +45,36 @@ defmodule Kafun.ObjectHeaders do
     end)
   end
 
+  @doc """
+  The headers to serve for an `Index.get/2` result: the object's own, plus
+  the bucket's default `Cache-Control` if the uploader gave no lifetime.
+  `Expires` counts as one, because `max-age` would override it.
+  """
+  @spec effective(map()) :: t()
+  def effective(meta) do
+    headers = Map.get(meta, :headers, %{})
+
+    case Map.get(meta, :default_cache_control, "") do
+      "" -> headers
+      _ when is_map_key(headers, "cache-control") or is_map_key(headers, "expires") -> headers
+      default -> Map.put(headers, "cache-control", default)
+    end
+  end
+
+  @doc """
+  Whether `value` is a comma-separated list of directives (RFC 9111 §5.2).
+  Syntax only: it catches `max-age: 60` or a stray newline, not a misspelt
+  directive, since unknown ones are allowed.
+  """
+  @spec valid_cache_control?(String.t()) :: boolean()
+  def valid_cache_control?(value) do
+    token = "[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+    directive = token <> "(?:=(?:" <> token <> ~S'|"[ !#-~]*"' <> "))?"
+
+    byte_size(value) <= 256 and
+      Regex.match?(Regex.compile!("\\A#{directive}(?:[ ]*,[ ]*#{directive})*\\z"), value)
+  end
+
   defp normalise("content-encoding", v) do
     v
     |> String.split(",")

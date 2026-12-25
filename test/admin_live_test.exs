@@ -192,6 +192,51 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "bucket default Cache-Control" do
+    setup do
+      path = Kafun.Storage.blob_path(Application.fetch_env!(:kafun, :root), "upbucket", "a.webp")
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, "webp")
+      :ok = Index.put("upbucket", "a.webp", 4, "e", "image/webp", 0)
+      :ok
+    end
+
+    defp save_default(lv, v), do: lv |> form("#cache-form", value: v) |> render_submit()
+
+    test "set, refuse a typo, clear" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+
+      assert save_default(lv, " public, max-age=60 ") =~ "default Cache-Control set to public, max-age=60"
+      assert Index.bucket_default_cache_control("upbucket") == "public, max-age=60"
+
+      html = save_default(lv, "max-age: 60")
+      assert html =~ "is not a valid Cache-Control value" and html =~ ~s(value="max-age: 60")
+      assert Index.bucket_default_cache_control("upbucket") == "public, max-age=60"
+
+      assert save_default(lv, "") =~ "default Cache-Control cleared"
+      assert Index.bucket_default_cache_control("upbucket") == ""
+    end
+
+    test "the object page shows it, and editing or renaming doesn't store it on the object" do
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket/a.webp")
+      refute html =~ "bucket default"
+
+      :ok = Index.set_bucket_default_cache_control("upbucket", "max-age=60")
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket/a.webp")
+      assert html =~ "max-age=60" and html =~ "bucket default"
+
+      render_click(lv, "edit", %{"mode" => "meta"})
+      lv |> form("form[phx-submit=save_meta]", %{"content_type" => "image/png", "meta_text" => ""}) |> render_submit()
+      assert {:ok, %{content_type: "image/png", headers: h}} = Index.get("upbucket", "a.webp")
+      assert h == %{}
+
+      render_click(lv, "edit", %{"mode" => "rename"})
+      lv |> form("form[phx-submit=save_rename]", %{"new_key" => "b.webp"}) |> render_submit()
+      assert {:ok, %{headers: h}} = Index.get("upbucket", "b.webp")
+      assert h == %{}
+    end
+  end
+
   describe "BucketLive grant form (tame #1405)" do
     setup do
       :ok = Index.create_access_key("OSKVNZLIEXBWI86XP6RG", "s1", "")

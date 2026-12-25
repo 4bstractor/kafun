@@ -894,7 +894,7 @@ defmodule Kafun.Router do
       |> put_resp_header("last-modified", http_date(meta.mtime))
       |> put_resp_header("accept-ranges", "bytes")
       |> put_user_meta(Map.get(meta, :meta, %{}))
-      |> put_stored_headers(Map.get(meta, :headers, %{}))
+      |> put_stored_headers(ObjectHeaders.effective(meta))
 
     case meta.content_type do
       nil -> conn
@@ -907,7 +907,7 @@ defmodule Kafun.Router do
   # `max-age=0` default would revalidate forever and never learn the
   # object's real lifetime.
   defp send_not_modified(conn, meta) do
-    freshness = Map.take(Map.get(meta, :headers, %{}), ["cache-control", "expires"])
+    freshness = meta |> ObjectHeaders.effective() |> Map.take(["cache-control", "expires"])
 
     conn
     |> put_resp_header("etag", ~s|"#{meta.etag}"|)
@@ -917,8 +917,8 @@ defmodule Kafun.Router do
   end
 
   # Replaces Plug's default `cache-control: max-age=0, private,
-  # must-revalidate` when the object was stored with its own. An object
-  # stored without one keeps that default.
+  # must-revalidate` when the object was stored with its own or its bucket
+  # has a default. With neither, Plug's stands.
   defp put_stored_headers(conn, headers) do
     Enum.reduce(headers, conn, fn {k, v}, acc -> put_resp_header(acc, k, v) end)
   end
