@@ -331,6 +331,30 @@ defmodule KafunAdminLiveTest do
       refute "k150" in keys_on(html)
     end
 
+    test "deleting the only row of the last page steps back a page" do
+      :ok = Index.put("upbucket", "k250", 1, "e", nil, 0)
+      for i <- 200..249, do: :ok = Index.delete("upbucket", "k#{i}")
+
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      next(lv)
+      assert_patch(lv)
+      next(lv)
+      page3 = assert_patch(lv)
+
+      lv |> element(~s{button[phx-value-key="k250"]}) |> render_click()
+      html = render(lv)
+      assert hd(keys_on(html)) == "k100"
+      assert html =~ "Page 2" and html =~ "deleted k250"
+      refute html =~ "Next →"
+
+      # Same, but arriving by link, so the previous page is unknown.
+      :ok = Index.put("upbucket", "k250", 1, "e", nil, 0)
+      {:ok, lv, _} = live(build_conn(), page3)
+      lv |> element(~s{button[phx-value-key="k250"]}) |> render_click()
+      html = render(lv)
+      assert hd(keys_on(html)) == "k000" and html =~ "Page 1"
+    end
+
     test "folders page too, and a folder resets to its own page 1" do
       for i <- 0..149 do
         :ok = Index.put("upbucket", "dir" <> String.pad_leading("#{i}", 3, "0") <> "/x", 1, "e", nil, 0)
@@ -347,6 +371,107 @@ defmodule KafunAdminLiveTest do
       assert html =~ "x"
       refute html =~ "Next →"
       refute html =~ "Page 2"
+    end
+  end
+
+  describe "confirmation prompts" do
+    # data-confirm is only an attribute; phoenix_html.js is what acts on it.
+    # LiveViewTest clicks straight through either way, so check the page
+    # really loads the script, ahead of LiveView's own click handler.
+    test "the layout loads the script that implements data-confirm" do
+      html = build_conn() |> get("/buckets") |> html_response(200)
+      scripts = Regex.scan(~r|src="(/assets/[^"?]+)|, html, capture: :all_but_first) |> List.flatten()
+      assert scripts == ~w(/assets/phoenix.js /assets/phoenix_html.js /assets/phoenix_live_view.js)
+      assert build_conn() |> get("/assets/phoenix_html.js") |> response(200) =~ "data-confirm"
+    end
+  end
+
+  describe "BucketLive bulk delete (tame #90)" do
+    setup do
+      root = Application.fetch_env!(:kafun, :root)
+
+      for key <- ~w(a.txt b.txt c.txt dir/inside.txt) do
+        src = Path.join(root, "src")
+        File.write!(src, key)
+        {:ok, size, etag} = Kafun.Storage.import_file(root, "upbucket", key, src)
+        :ok = Index.put("upbucket", key, size, etag, "text/plain", 0)
+      end
+
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      %{lv: lv, root: root}
+    end
+
+    defp pick(lv, keys), do: lv |> form("#objects-form") |> render_change(%{"keys" => keys})
+    defp pick_all(lv, params), do: lv |> element("#select-all") |> render_change(params)
+    defp delete_selected(lv), do: lv |> element("button", "Delete selected") |> render_click()
+    defp stored, do: Index.list("upbucket", max_keys: 1000) |> elem(0) |> Enum.map(& &1.key)
+    defp blob?(root, key), do: File.exists?(Kafun.Storage.blob_path(root, "upbucket", key))
+
+    test "deletes the ticked rows, bytes included, and nothing else", %{lv: lv, root: root} do
+      assert has_element?(lv, "button[disabled]", "Delete selected")
+
+      html = pick(lv, ["a.txt", "c.txt"])
+      assert html =~ "2 of 3 objects on this page selected"
+      assert html =~ "Delete 2 selected object(s) from upbucket?"
+
+      assert delete_selected(lv) =~ "deleted 2 objects"
+      assert stored() == ["b.txt", "dir/inside.txt"]
+      refute blob?(root, "a.txt") or blob?(root, "c.txt")
+      assert blob?(root, "b.txt")
+      assert has_element?(lv, "button[disabled]", "Delete selected")
+    end
+
+    test "select all takes the page's objects, never what is inside its folders", %{lv: lv} do
+      assert pick_all(lv, %{"all" => "on"}) =~ "3 of 3"
+      assert has_element?(lv, "#select-all[checked]")
+
+      # Unticking one row unticks the header; unticking the header clears.
+      pick(lv, ["a.txt", "b.txt"])
+      refute has_element?(lv, "#select-all[checked]")
+      assert pick_all(lv, %{}) =~ "0 of 3"
+
+      pick_all(lv, %{"all" => "on"})
+      delete_selected(lv)
+      assert stored() == ["dir/inside.txt"]
+    end
+
+    test "a key that is not on the page can't be selected", %{lv: lv} do
+      assert render_change(lv, "select", %{"keys" => ["dir/inside.txt"]}) =~ "0 of 3"
+      assert render_click(lv, "delete-selected", %{}) =~ "nothing selected"
+      assert length(stored()) == 4
+    end
+
+    test "changing folder drops the selection, coming back does not restore it", %{lv: lv} do
+      pick(lv, ["a.txt"])
+      assert render_patch(lv, "/buckets/upbucket?prefix=dir%2F") =~ "0 of 1"
+      assert render_patch(lv, "/buckets/upbucket") =~ "0 of 3"
+    end
+
+    test "clearing a full page brings the next rows up, and clearing the last steps back" do
+      for i <- 100..249, do: :ok = Index.put("upbucket", "p/k#{i}", 1, "e", nil, 0)
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?prefix=p%2F")
+
+      lv |> element("a", "Next →") |> render_click()
+      pick_all(lv, %{"all" => "on"})
+      delete_selected(lv)
+      html = render(lv)
+      assert html =~ "deleted 50 objects" and html =~ "0 of 100"
+      refute html =~ "← Previous"
+
+      pick_all(lv, %{"all" => "on"})
+      assert delete_selected(lv) =~ "No objects under this prefix"
+      assert Enum.filter(stored(), &String.starts_with?(&1, "p/")) == []
+    end
+  end
+
+  describe "BucketLive row labels" do
+    test "a folder with a non-ASCII name does not eat the start of its keys" do
+      :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)
+      :ok = Index.put("upbucket", "écran/été/sub/x", 1, "e", nil, 0)
+
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?" <> URI.encode_query(prefix: "écran/été/"))
+      assert has_element?(lv, "td a", ~r/^\s*photo\.png\s*$/)
+      assert has_element?(lv, "td a", ~r/^\s*sub\/\s*$/)
     end
   end
 

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Select several objects and delete them together** in the admin bucket
+  browser: a checkbox per row, one for the whole page, and a "Delete
+  selected" button that says how many it will remove. A selection covers
+  the page you are looking at and is dropped when you leave it. Folders
+  can't be selected.
+
+### Fixed
+
+- **Destructive buttons in the admin UI ask before acting.** The
+  confirmation text was on every button, but the script that shows it was
+  never loaded, so deleting an object or bucket, revoking or rotating a
+  key, removing a grant, deleting a user and aborting an upload all ran on
+  the first click.
+- **Names inside a folder with a non-ASCII name are shown in full.** The
+  admin bucket browser cut one character off the start of every row for
+  each extra byte in the folder's name (`photo.png` under `écran/` showed
+  as `hoto.png`). Only the label was wrong; links and deletes were not.
+- **Deleting everything on the last page goes back a page** instead of
+  leaving an empty table.
+
 ## [0.7.2] — 2026-12-18
 
 ### Fixed

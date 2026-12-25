@@ -28,6 +28,11 @@
       th { color: #8b949e; font-weight: 500; background: #161b22; }
       tbody tr:hover { background: #161b22; }
       td.num { text-align: right; font-variant-numeric: tabular-nums; }
+      .select { width: 2.25rem; }
+      .select input { display: block; width: 1rem; height: 1rem; margin: 0; cursor: pointer; }
+      .select-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center;
+                    gap: 0.75rem; padding: 0.5rem 0.75rem; background: #0d1117; color: #8b949e; }
+      .btn:disabled { opacity: 0.45; cursor: not-allowed; }
       .btn { display: inline-block; padding: 0.35rem 0.75rem; border-radius: 6px;
              border: 1px solid #30363d; background: #21262d; color: #c9d1d9;
              cursor: pointer; font: inherit; }
@@ -141,6 +146,9 @@
       .copy-link-row .pill { white-space: nowrap; }
     </style>
     <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix.js"}></script>
+    <%!-- phoenix_html.js is what makes data-confirm ask. LiveView does not, and
+         says nothing: without this file every "Delete" runs on the first click. --%>
+    <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix_html.js"}></script>
     <script defer phx-track-static type="text/javascript" src={~p"/assets/phoenix_live_view.js"}></script>
     <script defer type="text/javascript">
       window.addEventListener("DOMContentLoaded", () => {
