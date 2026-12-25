@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-25
+
 ### Added
 
 - **Sortable columns in the admin bucket browser.** Click Key, Modified or
@@ -471,7 +473,8 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/4bstractor/kafun/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/4bstractor/kafun/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/4bstractor/kafun/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/4bstractor/kafun/compare/v0.7.2...v0.8.0
