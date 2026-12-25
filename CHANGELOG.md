@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Select several objects and delete them together** in the admin bucket
+  browser: a checkbox per row, one for the whole page, and a "Delete
+  selected" button that says how many it will remove. A selection covers
+  the page you are looking at and is dropped when you leave it. Folders
+  can't be selected.
+
 ### Fixed
 
 - **Destructive buttons in the admin UI ask before acting.** The

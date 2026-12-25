@@ -35,7 +35,8 @@ defmodule Kafun.Admin.BucketLive do
           back: [],
           entries: [],
           common_prefixes: [],
-          truncated: false
+          truncated: false,
+          selected: MapSet.new()
         )
         |> allow_upload(:files,
           accept: :any,
@@ -103,10 +104,35 @@ defmodule Kafun.Admin.BucketLive do
 
   @impl true
   def handle_event("delete", %{"key" => key}, socket) do
-    :ok = Storage.delete(root(), socket.assigns.bucket, key)
-    :ok = Index.delete(socket.assigns.bucket, key)
+    delete_object(socket.assigns.bucket, key)
 
     {:noreply, socket |> assign(notice: {:info, "deleted #{key}"}) |> reload_after_delete()}
+  end
+
+  # The row checkboxes are one form, so every change carries the whole
+  # selection: nothing to drift if clicks arrive in a burst, and LiveView
+  # replays it by itself after a reconnect.
+  def handle_event("select", params, socket) do
+    {:noreply, select(socket, Map.get(params, "keys", []))}
+  end
+
+  def handle_event("select-all", params, socket) do
+    keys = if params["all"], do: Enum.map(socket.assigns.entries, & &1.key), else: []
+    {:noreply, select(socket, keys)}
+  end
+
+  def handle_event("delete-selected", _params, socket) do
+    keys = MapSet.to_list(socket.assigns.selected)
+    Enum.each(keys, &delete_object(socket.assigns.bucket, &1))
+
+    notice =
+      case keys do
+        [] -> {:error, "nothing selected"}
+        [key] -> {:info, "deleted #{key}"}
+        _ -> {:info, "deleted #{length(keys)} objects"}
+      end
+
+    {:noreply, socket |> assign(notice: notice) |> reload_after_delete()}
   end
 
   def handle_event("set-upload-prefix", %{"upload_prefix" => p}, socket) do
@@ -495,13 +521,32 @@ defmodule Kafun.Admin.BucketLive do
 
     {entries, common_prefixes, truncated?, next} = Index.list(socket.assigns.bucket, opts)
 
-    assign(socket,
+    socket
+    |> assign(
       entries: entries,
       common_prefixes: common_prefixes,
       truncated: truncated?,
       next_cursor: if(truncated?, do: next)
     )
+    |> select(socket.assigns.selected)
   end
+
+  # Only rows on the page can be selected, so "Delete selected" never
+  # removes something the operator can't see. Every reload goes through
+  # here, which is also what clears the selection on a page or folder change.
+  defp select(socket, keys) do
+    on_page = MapSet.new(socket.assigns.entries, & &1.key)
+    assign(socket, selected: MapSet.intersection(on_page, MapSet.new(keys)))
+  end
+
+  # Index first, as DeleteObjects does: a crash in between leaves an orphan
+  # blob for the GC, never a row whose bytes are gone.
+  defp delete_object(bucket, key) do
+    :ok = Index.delete(bucket, key)
+    :ok = Storage.delete(root(), bucket, key)
+  end
+
+  defp select_id(key), do: "select-" <> Base.url_encode64(key, padding: false)
 
   # Deleting the last rows of the last page would strand the operator on an
   # empty one: step back a page, or to the first if we don't know the way.
@@ -647,44 +692,66 @@ defmodule Kafun.Admin.BucketLive do
     <%= if @entries == [] and @common_prefixes == [] and @cursor == nil do %>
       <div class="empty">No objects under this prefix.</div>
     <% else %>
-      <table>
-        <thead>
-          <tr>
-            <th>Key</th>
-            <th>Modified</th>
-            <th class="num">Size</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <%= for cp <- @common_prefixes do %>
+      <form id="objects-form" phx-change="select" phx-submit="select">
+        <div :if={@entries != []} class="select-bar">
+          <button type="button" class="btn btn-danger" phx-click="delete-selected"
+                  disabled={MapSet.size(@selected) == 0}
+                  data-confirm={"Delete #{MapSet.size(@selected)} selected object(s) from #{@bucket}? This can't be undone."}>
+            Delete selected
+          </button>
+          <span>{MapSet.size(@selected)} of {length(@entries)} objects on this page selected</span>
+        </div>
+        <table>
+          <thead>
             <tr>
-              <td>
-                📁 <.link patch={~p"/buckets/#{@bucket}?prefix=#{cp}"}>{relative_label(cp, @prefix)}</.link>
-              </td>
-              <td>—</td>
-              <td class="num">—</td>
-              <td></td>
+              <th class="select">
+                <input :if={@entries != []} type="checkbox" id="select-all" name="all"
+                       phx-change="select-all"
+                       checked={@entries != [] and MapSet.size(@selected) == length(@entries)}
+                       aria-label="Select every object on this page" />
+              </th>
+              <th>Key</th>
+              <th>Modified</th>
+              <th class="num">Size</th>
+              <th></th>
             </tr>
-          <% end %>
-          <%= for e <- @entries do %>
-            <tr>
-              <td>
-                <.link navigate={~p"/buckets/#{@bucket}/#{e.key}"}>{relative_label(e.key, @prefix)}</.link>
-              </td>
-              <td>{format_date(e.mtime)}</td>
-              <td class="num">{humanize_bytes(e.size)}</td>
-              <td>
-                <button class="btn btn-danger" phx-click="delete"
-                        phx-value-key={e.key}
-                        data-confirm={"Delete #{e.key}?"}>
-                  Delete
-                </button>
-              </td>
-            </tr>
-          <% end %>
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            <%= for cp <- @common_prefixes do %>
+              <tr>
+                <td></td>
+                <td>
+                  📁 <.link patch={~p"/buckets/#{@bucket}?prefix=#{cp}"}>{relative_label(cp, @prefix)}</.link>
+                </td>
+                <td>—</td>
+                <td class="num">—</td>
+                <td></td>
+              </tr>
+            <% end %>
+            <%= for e <- @entries do %>
+              <tr>
+                <td class="select">
+                  <input type="checkbox" id={select_id(e.key)} name="keys[]" value={e.key}
+                         checked={MapSet.member?(@selected, e.key)}
+                         aria-label={"Select #{e.key}"} />
+                </td>
+                <td>
+                  <.link navigate={~p"/buckets/#{@bucket}/#{e.key}"}>{relative_label(e.key, @prefix)}</.link>
+                </td>
+                <td>{format_date(e.mtime)}</td>
+                <td class="num">{humanize_bytes(e.size)}</td>
+                <td>
+                  <button type="button" class="btn btn-danger" phx-click="delete"
+                          phx-value-key={e.key}
+                          data-confirm={"Delete #{e.key}?"}>
+                    Delete
+                  </button>
+                </td>
+              </tr>
+            <% end %>
+          </tbody>
+        </table>
+      </form>
       <%= if @truncated or @cursor != nil do %>
         <nav class="row pager" style="margin-top: 0.75rem; gap: 0.75rem; align-items: center;">
           <%= cond do %>
