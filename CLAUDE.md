@@ -162,6 +162,14 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 
 Edit-metadata writes directly via `Index.put/8`, bypassing HTTP since same-key meta-only update is just an index row update. Rename is `Storage.copy_blob` + `Index.put` + `Storage.delete` + `Index.delete`. Drag-and-drop upload uses Phoenix LV's `allow_upload` primitives + a `Storage.import_file/4` helper that does the same temp+rename + inline-MD5 dance as a wire PUT.
 
+**Image grid and viewer.** `?view=grid` on `BucketLive` renders the same rows as tiles, and the `Gallery` hook in the root layout runs the viewer entirely client-side (a `<dialog phx-update="ignore">`). Things that are easy to undo by accident:
+- Tiles are full-size originals (kafun has no image library; thumbnails are tame #101). The server renders `data-lazy`, never `src`; the hook sets `src` when a tile nears the screen, and the LiveSocket's `onBeforeElUpdated` keeps it across patches. Native `loading="lazy"` fetched nearly all 100.
+- Which files are images is decided by extension, because listings don't carry the content type.
+- `Signing.image_urls/3` signs as of the start of the hour, so URLs are the same on reload and the browser cache works. URLs are made in `load_page`, not in `render`.
+- After a patch, the hook's `updated()` runs *before* the address changes. Compare tiles, not `location`.
+
+LiveViewTest sees none of this. Check it in a browser, Chromium as well as Firefox.
+
 **Admin UI auth model.** A login form at `/login` and a signed session cookie. HTTP Basic is gone: browsers keep no durable handle on it, so there was no sign-out, no "stay signed in", and operators ended up storing the credential in a text file to paste from — which defeats the point of having one.
 
 `Kafun.Admin.Accounts.authenticate/2` is the single decision point and accepts three credential sources, in order:
@@ -239,7 +247,7 @@ Everything below is forward-looking. Near-term follow-ups are tracked as tame ta
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
 - Functional gaps: none on the list. (Batched drag-and-drop upload + skip reporting: done in v0.4.x. Bucket-browser pagination: done in v0.7.1. Bulk select + delete: done in v0.8.0. Key search: done in v0.9.0. Sortable columns: done in v0.11.0. Folder rename, move and delete: done in v0.12.0.)
-- Image-aware: grid view for image-heavy buckets, lightbox with arrow-key nav, side-by-side compare, EXIF in object detail, derived-thumbnail caching.
+- Image-aware: side-by-side compare, EXIF in object detail, derived-thumbnail caching. (Grid view and full-screen viewer: done, tame #97 and #98.)
 
 **Smaller follow-ups:**
 - LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive (uploads, grant form, pagination), ObjectLive's header handling, login and UsersLive are covered; KeysLive, UploadsLive, StatusLive and the rest of ObjectLive are still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Browse images in the admin UI.** Any folder can be switched from a
+  list to a grid of its images. Sorting, search, folders and deleting
+  work the same in both.
+  - Click an image to see it full size. The arrow keys go through the
+    folder and carry on into the next page.
+  - Press S there to select an image, then close the viewer and delete
+    everything you selected in one go.
+  - The grid shows the original files, not thumbnails, and loads each one
+    only as you scroll near it.
+
 ## [0.12.0] — 2026-12-25
 
 ### Added
