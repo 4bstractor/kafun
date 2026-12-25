@@ -51,6 +51,14 @@ defmodule Kafun.GC do
         }
   def status, do: GenServer.call(@name, :status)
 
+  @doc """
+  Run `fun` with no orphan-blob sweep in progress, waiting for a current one
+  to end. For work that briefly has blobs with no row (`Kafun.FolderJob`).
+  Sweeps that come due meanwhile skip that pass. The lock dies with its holder.
+  """
+  @spec exclusively((-> result)) :: result when result: var
+  def exclusively(fun), do: :global.trans({@name, self()}, fun, [node()])
+
   @impl true
   def init(opts) do
     interval_ms = Keyword.fetch!(opts, :interval_ms)
@@ -123,7 +131,12 @@ defmodule Kafun.GC do
 
     abandoned = sweep_abandoned_uploads(state.root, upload_cutoff)
     orphan_dirs = sweep_orphan_part_dirs(state.root)
-    orphan_blobs = sweep_orphan_blobs(state.root, blob_cutoff)
+
+    orphan_blobs =
+      case :global.trans({@name, self()}, fn -> sweep_orphan_blobs(state.root, blob_cutoff) end, [node()], 0) do
+        :aborted -> 0
+        n -> n
+      end
 
     duration = System.monotonic_time(:microsecond) - started
 
