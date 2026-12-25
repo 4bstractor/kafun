@@ -90,7 +90,8 @@ A second port (`KAFUN_ADMIN_PORT`, default 8334) serves a Phoenix
 LiveView dashboard:
 
 - Bucket browser with paginated listing, drag-and-drop upload,
-  inline preview, rename, delete.
+  inline preview, rename, delete. Key search, sortable columns, and
+  whole-folder rename, move and delete.
 - Per-bucket permissions panel: public-read toggle + per-key grants.
 - Access-key management: generate, revoke, rotate secret, edit
   description.

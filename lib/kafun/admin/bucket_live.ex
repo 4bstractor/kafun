@@ -8,7 +8,7 @@ defmodule Kafun.Admin.BucketLive do
     router: Kafun.Admin.Router,
     statics: ~w(assets favicon.ico favicon.png)
 
-  alias Kafun.{Index, S3XML, Storage}
+  alias Kafun.{FolderJob, Index, S3XML, Storage}
 
   @page_size 100
 
@@ -26,6 +26,7 @@ defmodule Kafun.Admin.BucketLive do
   @impl true
   def mount(%{"bucket" => bucket}, _session, socket) do
     if Index.bucket_exists?(bucket) do
+      if connected?(socket), do: FolderJob.subscribe()
       max_mb = Application.get_env(:kafun, :admin_max_upload_mb, 256)
       max_files = Application.get_env(:kafun, :admin_max_upload_files, 50)
 
@@ -49,7 +50,9 @@ defmodule Kafun.Admin.BucketLive do
           rows: [],
           entries: [],
           truncated: false,
-          selected: MapSet.new()
+          selected: MapSet.new(),
+          folder: nil,
+          job: FolderJob.status()
         )
         |> allow_upload(:files,
           accept: :any,
@@ -87,7 +90,7 @@ defmodule Kafun.Admin.BucketLive do
       |> assign(back: back_stack(socket.assigns, {prefix, q, sort}, cursor))
       |> then(fn s ->
         # Searching or paging must not reset a destination typed by hand.
-        if prefix == s.assigns.prefix, do: s, else: assign(s, upload_prefix: prefix)
+        if prefix == s.assigns.prefix, do: s, else: assign(s, upload_prefix: prefix, folder: nil)
       end)
       |> assign(prefix: prefix, q: q, sort: sort, cursor: cursor)
       # What links are built from, on its own so that an upload's progress
@@ -252,6 +255,67 @@ defmodule Kafun.Admin.BucketLive do
     {:noreply, socket |> safe_cancel(ref) |> dec_wave(1) |> maybe_wave_done()}
   end
 
+  ## Folder panel: rename/move or delete everything under the prefix.
+  ## Nothing starts without a plan the operator has seen (`Kafun.FolderJob`).
+
+  def handle_event("folder-open", %{"op" => "move"}, socket) do
+    to = String.trim_trailing(socket.assigns.prefix, "/")
+    {:noreply, assign(socket, folder: %{op: :move, to: to, plan: nil, error: nil})}
+  end
+
+  def handle_event("folder-open", %{"op" => "delete"}, %{assigns: %{prefix: prefix}} = socket)
+      when prefix != "" do
+    {:ok, plan} = FolderJob.plan_delete(socket.assigns.bucket, prefix)
+    {:noreply, assign(socket, folder: %{op: :delete, plan: plan, error: nil})}
+  end
+
+  def handle_event("folder-close", _params, socket), do: {:noreply, assign(socket, folder: nil)}
+
+  def handle_event("folder-check", %{"to" => to}, %{assigns: %{prefix: prefix}} = socket)
+      when prefix != "" do
+    folder =
+      case FolderJob.plan_move(socket.assigns.bucket, prefix, to) do
+        {:ok, plan} -> %{op: :move, to: to, plan: plan, error: nil}
+        {:error, why} -> %{op: :move, to: to, plan: nil, error: why}
+      end
+
+    {:noreply, assign(socket, folder: folder)}
+  end
+
+  # Editing the path after a check drops the plan: the button must never run
+  # something other than what is typed above it.
+  def handle_event("folder-edit", %{"to" => to}, socket) do
+    case socket.assigns.folder do
+      %{op: :move, to: old} = folder when old != to ->
+        {:noreply, assign(socket, folder: %{folder | to: to, plan: nil, error: nil})}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("folder-move", _params, %{assigns: %{folder: %{op: :move, plan: %{} = plan}}} = socket),
+    do: {:noreply, start_folder_job(socket, plan)}
+
+  def handle_event("folder-delete", %{"name" => typed}, %{assigns: %{folder: %{op: :delete, plan: plan}}} = socket) do
+    if String.trim(typed) == folder_name(plan.from) do
+      {:noreply, start_folder_job(socket, plan)}
+    else
+      error = "that doesn't match the folder's name, so nothing was deleted"
+      {:noreply, assign(socket, folder: %{socket.assigns.folder | error: error})}
+    end
+  end
+
+  def handle_event("folder-stop", _params, socket) do
+    FolderJob.stop()
+    {:noreply, socket}
+  end
+
+  def handle_event("folder-dismiss", _params, socket) do
+    FolderJob.dismiss()
+    {:noreply, assign(socket, job: nil)}
+  end
+
   ## Permissions panel
 
   def handle_event("toggle_public_read", _params, socket) do
@@ -320,7 +384,32 @@ defmodule Kafun.Admin.BucketLive do
      |> assign(notice: {:info, "revoked grant for #{mask_id(key_id)}"})}
   end
 
+  defp start_folder_job(socket, plan) do
+    case FolderJob.start(plan) do
+      :ok ->
+        assign(socket, folder: nil, notice: nil)
+
+      {:error, :busy} ->
+        assign(socket,
+          folder: %{socket.assigns.folder | error: "another folder job is running; try again when it ends"}
+        )
+
+      {:error, :clashes} ->
+        socket
+    end
+  end
+
   @impl true
+  def handle_info({:folder_job, job}, socket) do
+    socket = assign(socket, job: job)
+
+    if job.state != :running and job.bucket == socket.assigns.bucket do
+      {:noreply, load_page(socket, socket.assigns.prefix)}
+    else
+      {:noreply, socket}
+    end
+  end
+
   def handle_info(:finish_wave, socket) do
     conf = socket.assigns.uploads.files
     {consumed_pending, stuck} = Enum.split_with(conf.entries, & &1.done?)
@@ -688,6 +777,60 @@ defmodule Kafun.Admin.BucketLive do
     """
   end
 
+  # "a/b/" → "b"
+  defp folder_name(prefix), do: prefix |> String.trim_trailing("/") |> String.split("/") |> List.last()
+
+  defp files(1), do: "1 file"
+  defp files(n), do: "#{n} files"
+
+  attr :job, :map, required: true
+  attr :view, :map, required: true
+
+  defp folder_job(assigns) do
+    ~H"""
+    <div class={["folder-job", @job.state != :running && (@job.state != :done or @job.failed > 0) && "folder-job-warn"]}
+         id="folder-job" role="status">
+      <div class="row">
+        <strong>{folder_job_title(@job)}</strong>
+        <progress :if={@job.state == :running} max={@job.total} value={@job.done + @job.failed} class="folder-bar" />
+        <button :if={@job.state == :running} type="button" class="btn" phx-click="folder-stop">Stop</button>
+        <.link :if={@job.op == :move and @job.state != :running and @job.done > 0} class="btn"
+               patch={view_path(@view, prefix: @job.to, q: "")}>Open {@job.to}</.link>
+        <button :if={@job.state != :running} type="button" class="btn" phx-click="folder-dismiss">Dismiss</button>
+      </div>
+      <p :if={@job.state == :running}>You can leave this page; it carries on.</p>
+      <p :if={@job.state in [:stopped, :crashed]}>
+        {if @job.op == :move,
+          do: "Nothing is lost: every file is in either its old place or its new one.",
+          else: "The files it hadn't reached are untouched."}
+        Do the same again to finish.
+      </p>
+      <p :if={@job.state == :done and @job.left?}>
+        Some files are still in {@job.from}: ones listed here, or uploaded after you checked.
+      </p>
+      <details :if={@job.failed > 0} open>
+        <summary>{files(@job.failed)} left alone</summary>
+        <ul>
+          <li :for={{key, why} <- @job.failures}><code>{key}</code>: {why}</li>
+          <li :if={@job.failed > length(@job.failures)}>… and {@job.failed - length(@job.failures)} more</li>
+        </ul>
+      </details>
+    </div>
+    """
+  end
+
+  defp folder_job_title(%{op: op, state: state} = j) do
+    {doing, did} = if op == :move, do: {"Moving", "Moved"}, else: {"Deleting", "Deleted"}
+    where = if op == :move, do: "#{j.from} to #{j.to}", else: j.from
+
+    case state do
+      :running -> "#{doing} #{where}: #{j.done + j.failed} of #{files(j.total)}"
+      :done -> "#{did} #{files(j.done)}: #{where}"
+      :stopped -> "Stopped. #{did} #{j.done} of #{files(j.total)}: #{where}"
+      :crashed -> "Failed partway. #{did} at least #{j.done} of #{files(j.total)}: #{where}"
+    end
+  end
+
   defp root, do: Application.fetch_env!(:kafun, :root)
 
   defp humanize_bytes(n) when n < 1024, do: "#{n} B"
@@ -734,6 +877,60 @@ defmodule Kafun.Admin.BucketLive do
         <.link patch={view_path(@view, prefix: parent, q: "")}>↰ up one level</.link>
       </p>
     <% end %>
+
+    <.folder_job :if={@job && @job.bucket == @bucket} job={@job} view={@view} />
+
+    <div :if={@prefix != "" and @q == "" and @folder == nil and @rows != []} class="row" style="margin-bottom: 1rem;">
+      <button type="button" class="btn" phx-click="folder-open" phx-value-op="move">Rename or move folder…</button>
+      <button type="button" class="btn btn-danger" phx-click="folder-open" phx-value-op="delete">Delete folder…</button>
+    </div>
+
+    <div :if={@folder} class="perms-block" id="folder-panel" style="margin-bottom: 1rem;">
+      <%= if @folder.op == :move do %>
+        <form id="folder-move-form" class="row" phx-change="folder-edit" phx-submit="folder-check">
+          <label for="folder-to">Move <code>{@prefix}</code> to</label>
+          <input type="text" id="folder-to" name="to" value={@folder.to} autocomplete="off" style="max-width: 420px;" />
+          <button type="submit" class="btn">Check</button>
+          <button type="button" class="btn" phx-click="folder-close">Cancel</button>
+        </form>
+        <%= if plan = @folder.plan do %>
+          <p>
+            <strong>{files(plan.count)}, {humanize_bytes(plan.bytes)}</strong>:
+            <code>{plan.from}</code> → <code>{plan.to}</code>, subfolders included.
+            <%= if plan.existing > 0 and plan.clashes == [] do %>
+              {plan.to} already has {files(plan.existing)}; these go in beside them, with no name in common.
+            <% end %>
+          </p>
+          <%= if plan.clashes == [] do %>
+            <button type="button" class="btn btn-primary" phx-click="folder-move">Move {files(plan.count)}</button>
+            <p class="folder-note">
+              Links and apps that use the old names will stop working. Sizes, dates and metadata are kept.
+            </p>
+          <% else %>
+            <div class="folder-error">
+              Nothing was moved: {files(length(plan.clashes))} already there with the same name. Rename or delete
+              them first, or pick another path.
+              <ul>
+                <li :for={k <- Enum.take(plan.clashes, 20)}><code>{k}</code></li>
+                <li :if={length(plan.clashes) > 20}>… and {length(plan.clashes) - 20} more</li>
+              </ul>
+            </div>
+          <% end %>
+        <% end %>
+      <% else %>
+        <p style="margin-top: 0;">
+          This deletes <strong>{files(@folder.plan.count)}, {humanize_bytes(@folder.plan.bytes)}</strong>:
+          everything in <code>{@prefix}</code>, subfolders included. It can't be undone.
+        </p>
+        <form id="folder-delete-form" class="row" phx-submit="folder-delete">
+          <label for="folder-name">Type <code>{folder_name(@prefix)}</code> to confirm</label>
+          <input type="text" id="folder-name" name="name" autocomplete="off" style="max-width: 260px;" />
+          <button type="submit" class="btn btn-danger">Delete {files(@folder.plan.count)}</button>
+          <button type="button" class="btn" phx-click="folder-close">Cancel</button>
+        </form>
+      <% end %>
+      <div :if={@folder.error} class="folder-error">{@folder.error}</div>
+    </div>
 
     <form id="upload-form" phx-change="validate" phx-submit="validate" class="upload-block">
       <div class="upload-prefix-row">

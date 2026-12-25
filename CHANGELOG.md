@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Rename, move or delete a whole folder** in the admin bucket browser.
+  You see the file count and total size before anything happens, and
+  deleting also asks for the folder's name. It runs in the background,
+  with progress and a Stop button, and you can leave the page.
+  - Nothing is ever overwritten. If a name is already taken at the new
+    path, the move is refused and the clashes are listed.
+  - No data is copied: files get their new name in place, so size doesn't
+    matter, and dates, metadata and headers are kept.
+  - It can stop at any point, even by a crash, without losing a file. Do
+    the same move again to finish it.
+  - Files uploaded or replaced after you checked are left where they are.
+  - Moving needs a filesystem with hard links (ZFS, ext4, XFS and Btrfs
+    all have them). Without them it refuses and leaves everything alone.
+
 ## [0.11.0] — 2026-12-25
 
 ### Added
