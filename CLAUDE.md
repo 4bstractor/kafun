@@ -212,11 +212,12 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 
 ## Roadmap
 
-Status as of v0.7.2 (2026-12-18): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
+Status as of v0.8.0 (2026-12-24): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
 - v0.2.1–v0.4.2: public release Phase 1, Vault encryption at rest, batched admin uploads.
 - v0.5.0–v0.6.1: presigned URLs, admin login accounts, and the end of the unverified (empty-secret) mode.
 - v0.6.2–v0.6.3: keys that need escaping work from real S3 clients, for both signatures and listings.
 - v0.7.0–v0.7.2: stored `Cache-Control` and the other standard headers, a safer grant form, bucket-browser pagination.
+- v0.8.0: bulk select + delete, and confirmation prompts that actually appear (`data-confirm` needs `phoenix_html.js`, which the layout had never loaded).
 
 Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
@@ -228,7 +229,7 @@ Everything below is forward-looking. Near-term follow-ups are tracked as tame ta
 
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
-- Functional gaps: sortable columns, search-keys-within-a-bucket, folder rename / prefix move. (Batched drag-and-drop upload + skip reporting: done in v0.4.x. Bucket-browser pagination: done in v0.7.1. Bulk select + delete: done, tame #90.)
+- Functional gaps: sortable columns, search-keys-within-a-bucket, folder rename / prefix move. (Batched drag-and-drop upload + skip reporting: done in v0.4.x. Bucket-browser pagination: done in v0.7.1. Bulk select + delete: done in v0.8.0.)
 - Image-aware: grid view for image-heavy buckets, lightbox with arrow-key nav, side-by-side compare, EXIF in object detail, derived-thumbnail caching.
 
 **Smaller follow-ups:**
