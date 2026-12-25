@@ -120,6 +120,24 @@ defmodule Kafun.Index do
   def search(bucket, term, opts \\ []) when term != "",
     do: GenServer.call(@name, {:search, bucket, term, opts})
 
+  @doc """
+  One folder's contents in an order the key index can't give: by `:size`,
+  `:mtime` or `:name`, `:asc` or `:desc`. For the admin UI.
+
+  Folders are rows too (`folder?: true`), carrying the total size and newest
+  mtime of everything inside them, and sort among the files by those. With
+  `:search` the rows are instead the matching keys at any depth, as `search/3`.
+
+  Every page scans the whole prefix: about 70 ms for 127k keys on yomi. The
+  same warning as `search/3` applies.
+
+  Options: `:prefix`, `:search`, `:max_keys`, `:continuation` (the returned
+  `next`, valid only for the same order). Returns `{rows, truncated?, next}`.
+  """
+  def list_sorted(bucket, by, dir, opts \\ [])
+      when by in [:name, :size, :mtime] and dir in [:asc, :desc],
+      do: GenServer.call(@name, {:list_sorted, bucket, by, dir, opts})
+
   @spec init_upload(String.t(), String.t(), String.t(), String.t() | nil,
                     %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) :: :ok
   def init_upload(upload_id, bucket, key, content_type, meta \\ %{}, headers \\ %{}) do
@@ -1065,6 +1083,66 @@ defmodule Kafun.Index do
     {:reply, {entries, more != [], next}, state}
   end
 
+  def handle_call({:list_sorted, bucket, by, dir, opts}, _from, state) do
+    prefix = Keyword.get(opts, :prefix, "")
+    term = Keyword.get(opts, :search, "")
+    max_keys = opts |> Keyword.get(:max_keys, 1000) |> max(1) |> min(1000)
+    upper = (prefix != "" && upper_bound(prefix)) || {:blob, <<0xFF>>}
+
+    # By name, every row has the same value. Not a bare `0`: ORDER BY would
+    # read that as a column number.
+    value = Map.fetch!(%{name: "0 * folder", size: "size", mtime: "mtime"}, by)
+    {order, past} = Map.fetch!(%{asc: {"ASC", ">"}, desc: {"DESC", "<"}}, dir)
+    range = "FROM objects WHERE bucket = ?1 AND key >= ?2 AND key < ?3"
+    rest = "substr(key, length(?4) + 1)"
+
+    rows_sql =
+      if term == "" do
+        """
+        SELECT key AS name, size, etag, mtime, 0 AS folder #{range} AND instr(#{rest}, '/') = 0
+        UNION ALL
+        SELECT substr(key, 1, length(?4) + instr(#{rest}, '/')), SUM(size), '', MAX(mtime), 1
+        #{range} AND instr(#{rest}, '/') > 0 GROUP BY 1
+        """
+      else
+        """
+        SELECT key AS name, size, etag, mtime, 0 AS folder #{range}
+          AND instr(lower(#{rest}), lower(?5)) > 0
+        """
+      end
+
+    {where, cursor_args} =
+      case sorted_cursor(opts[:continuation]) do
+        nil -> {"", []}
+        {v, name} -> {"WHERE (#{value}, name) #{past} (?7, ?8)", [v, name]}
+      end
+
+    # Built per call: a person clicking a header, not a hot path.
+    stmt =
+      prep(state.conn, """
+      SELECT name, size, etag, mtime, folder FROM (#{rows_sql}) #{where}
+      ORDER BY #{value} #{order}, name #{order} LIMIT ?6
+      """)
+
+    :ok = Sqlite3.bind(stmt, [bucket, prefix, upper, prefix, term, max_keys + 1 | cursor_args])
+    rows = drain(state.conn, stmt, [])
+    :ok = Sqlite3.release(state.conn, stmt)
+
+    {page, more} = Enum.split(rows, max_keys)
+
+    entries =
+      for [name, size, etag, mtime, folder] <- page,
+          do: %{key: name, size: size, etag: etag, mtime: mtime, folder?: folder == 1}
+
+    next =
+      if more != [] do
+        last = List.last(entries)
+        "#{Map.get(last, by, 0)}:#{last.key}"
+      end
+
+    {:reply, {entries, more != [], next}, state}
+  end
+
   def handle_call({:init_upload, id, b, k, ct, meta, headers}, _from, state) do
     run(state, :init_upload, [
       id, b, k, ct, System.system_time(:second), encode_meta(meta), encode_meta(headers)
@@ -1259,6 +1337,17 @@ defmodule Kafun.Index do
 
     :ok = Sqlite3.reset(s)
     result
+  end
+
+  # `<sort value>:<name>` of the last row shown. Anything else (a cursor from
+  # another sort order, a mangled URL) starts from the top. The range check
+  # matters: SQLite can't bind a bigger integer, and failing to would take
+  # down this process, and S3 with it, over a hand-edited link.
+  defp sorted_cursor(cursor) do
+    case Integer.parse(cursor || "") do
+      {value, ":" <> name} when value in -0x8000000000000000..0x7FFFFFFFFFFFFFFF -> {value, name}
+      _ -> nil
+    end
   end
 
   defp fetch_all(%State{conn: conn, stmts: stmts}, key, args) do

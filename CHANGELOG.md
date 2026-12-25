@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Sortable columns in the admin bucket browser.** Click Key, Modified or
+  Size to sort the whole folder, not just the page on screen. Sorted by
+  size or date, folders show and rank by the total size and newest file of
+  everything inside them. Works on search results too, and carries into
+  the folders you open.
+
 ## [0.10.0] — 2026-12-25
 
 **Upgrading:** no manual step. One column (`buckets.default_cache_control`)

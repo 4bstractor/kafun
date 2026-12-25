@@ -1332,6 +1332,83 @@ defmodule KafunTest do
     end
   end
 
+  describe "Index.list_sorted/4 (tame #92)" do
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-sort-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      on_exit(fn -> File.rm_rf!(tmp) end)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+
+      # {key, size, mtime}
+      for {k, s, t} <- [
+            {"b.txt", 50, 300},
+            {"a.txt", 9, 100},
+            {"dir/x", 30, 200},
+            {"dir/sub/y", 40, 900},
+            {"Z", 100, 5},
+            {"dir.txt", 9, 400}
+          ],
+          do: :ok = Index.put("srt", k, s, "e", nil, t)
+
+      :ok = Index.put("elsewhere", "huge", 9999, "e", nil, 9999)
+      :ok
+    end
+
+    defp names(by, dir, opts \\ []) do
+      {rows, _, _} = Index.list_sorted("srt", by, dir, opts)
+      Enum.map(rows, & &1.key)
+    end
+
+    test "sorts files and folders together, folders by what is inside them" do
+      # dir/ totals 70 bytes, newest 900. Ties fall back to the name.
+      assert names(:size, :desc) == ~w(Z dir/ b.txt dir.txt a.txt)
+      assert names(:size, :asc) == ~w(a.txt dir.txt b.txt dir/ Z)
+      assert names(:mtime, :desc) == ~w(dir/ dir.txt b.txt a.txt Z)
+      assert names(:name, :desc) == ~w(dir/ dir.txt b.txt a.txt Z)
+
+      {rows, false, nil} = Index.list_sorted("srt", :size, :desc)
+      assert %{folder?: true, size: 70, mtime: 900} = Enum.find(rows, &(&1.key == "dir/"))
+      assert %{folder?: false, size: 100} = hd(rows)
+    end
+
+    test "inside a prefix, and on search results" do
+      assert names(:size, :desc, prefix: "dir/") == ~w(dir/sub/ dir/x)
+      assert names(:size, :desc, search: "TXT") == ~w(b.txt dir.txt a.txt)
+      assert names(:size, :desc, prefix: "dir/", search: "y") == ["dir/sub/y"]
+
+      :ok = Index.put("srt", "écran/été/x", 1, "e", nil, 0)
+      assert names(:size, :desc, prefix: "écran/") == ["écran/été/"]
+    end
+
+    test "paging visits every row once, ties and folders included, in both directions" do
+      for i <- 10..40, do: :ok = Index.put("srt", "t#{i}", 9, "e", nil, 100)
+      for i <- 1..5, do: :ok = Index.put("srt", "f#{i}/x", 9, "e", nil, 100)
+
+      pages = fn pages, by, dir, cursor ->
+        case Index.list_sorted("srt", by, dir, max_keys: 4, continuation: cursor) do
+          {rows, true, next} when length(rows) == 4 -> rows ++ pages.(pages, by, dir, next)
+          {rows, false, nil} when rows != [] -> rows
+        end
+      end
+
+      for by <- [:name, :size, :mtime], dir <- [:asc, :desc] do
+        assert Enum.map(pages.(pages, by, dir, nil), & &1.key) == names(by, dir), "#{by} #{dir}"
+        assert length(names(by, dir)) == 41
+      end
+
+      assert Enum.reverse(names(:size, :asc)) == names(:size, :desc)
+    end
+
+    test "a cursor that isn't one starts from the top" do
+      for bad <- ["k150", "12", ":x", "99999999999999999999999:x", "-99999999999999999999999:x"],
+          do: assert(names(:size, :desc, continuation: bad) == names(:size, :desc), bad)
+
+      # Odd but well-formed ones must not take the index down either.
+      for odd <- ["9:" <> <<0xFF, 0>>, "9223372036854775807:x", "0:"], do: names(:size, :desc, continuation: odd)
+      assert Index.bucket_exists?("srt")
+    end
+  end
+
   describe "Index.upper_bound/1" do
     test "increments the last byte" do
       assert Index.upper_bound("foo") == "fop"
