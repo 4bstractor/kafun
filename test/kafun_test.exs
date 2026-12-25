@@ -1249,6 +1249,59 @@ defmodule KafunTest do
     end
   end
 
+  describe "Index.search/3 (tame #93)" do
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "kafun-search-#{System.unique_integer([:positive])}")
+      File.mkdir_p!(tmp)
+      on_exit(fn -> File.rm_rf!(tmp) end)
+      start_supervised!({Index, db_path: Path.join(tmp, "index.db")})
+      :ok
+    end
+
+    defp seed(keys), do: for(k <- keys, do: :ok = Index.put("tst", k, 1, "e", nil, 0))
+
+    defp found(term, opts \\ []) do
+      {entries, _, _} = Index.search("tst", term, opts)
+      Enum.map(entries, & &1.key)
+    end
+
+    test "matches anywhere in the key, ignoring case, in this bucket only" do
+      seed(~w(a/Cat.png b/concat.txt dog.png))
+      :ok = Index.put("other", "cat", 1, "e", nil, 0)
+
+      assert found("cat") == ~w(a/Cat.png b/concat.txt)
+      assert found("CAT") == ~w(a/Cat.png b/concat.txt)
+      assert found("b/con") == ["b/concat.txt"]
+      assert found("zebra") == []
+    end
+
+    test "the term is literal: LIKE and GLOB wildcards mean themselves" do
+      seed(["100%.txt", "100x.txt", "a_b", "axb", "st*r", "star"])
+      assert found("0%") == ["100%.txt"]
+      assert found("a_b") == ["a_b"]
+      assert found("t*r") == ["st*r"]
+    end
+
+    test "a prefix limits the search and is not itself matched" do
+      seed(~w(std/a.png std/deep/std.png stdlib/a.png z/std/a.png))
+      assert found("std", prefix: "std/") == ["std/deep/std.png"]
+      assert found("a.png", prefix: "std/") == ["std/a.png"]
+
+      # Non-ASCII prefix: SQLite counts characters here, not bytes.
+      seed(["écran/été/ab.png"])
+      assert found("ab", prefix: "écran/été/") == ["écran/été/ab.png"]
+      assert found("t", prefix: "écran/été/") == []
+    end
+
+    test "pages through matches without gaps, repeats or an empty last page" do
+      seed(for i <- 10..29, do: "k#{i}-#{if rem(i, 2) == 0, do: "hit", else: "miss"}")
+
+      {p1, true, next} = Index.search("tst", "hit", max_keys: 5)
+      {p2, false, nil} = Index.search("tst", "hit", max_keys: 5, continuation: next)
+      assert Enum.map(p1 ++ p2, & &1.key) == for(i <- 10..28//2, do: "k#{i}-hit")
+    end
+  end
+
   describe "Index.upper_bound/1" do
     test "increments the last byte" do
       assert Index.upper_bound("foo") == "fop"
