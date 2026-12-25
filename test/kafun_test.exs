@@ -979,6 +979,36 @@ defmodule KafunTest do
       assert conn.resp_body == "presigned body"
     end
 
+    # The shape boto3's default config mints (values made up: V2 is refused
+    # before anything is checked).
+    @sigv2 "?AWSAccessKeyId=PSKEY&Signature=c2lnbmF0dXJl&Expires=4102444800"
+
+    test "a SigV2 URL is refused with an error that names the fix" do
+      conn = presigned_router_call(:put, url_for("photos", "a.png") <> @sigv2, "x")
+      assert conn.status == 400
+      assert conn.resp_body =~ "<Code>InvalidRequest</Code>"
+      assert conn.resp_body =~ "s3v4"
+      assert Index.get("photos", "a.png") == :not_found
+
+      conn =
+        Plug.Test.conn(:get, "/photos/a.png")
+        |> Plug.Conn.put_req_header("authorization", "AWS PSKEY:c2lnbmF0dXJl")
+        |> Kafun.Router.call(Kafun.Router.init([]))
+
+      assert conn.status == 400 and conn.resp_body =~ "s3v4"
+
+      # No credentials of any kind is still a plain 403.
+      conn = presigned_router_call(:get, url_for("photos", "a.png"))
+      assert conn.status == 403 and conn.resp_body =~ "not authenticated"
+    end
+
+    test "SigV2 parameters don't get in the way of a public-read bucket" do
+      Index.set_bucket_public_read("photos", true)
+      put = SigV4.presign(:put, url_for("photos", "a.png"), access_key: "PSKEY", secret_key: "ps-secret")
+      assert presigned_router_call(:put, put, "x").status == 200
+      assert presigned_router_call(:get, url_for("photos", "a.png") <> @sigv2).status == 200
+    end
+
     test "the grant is still enforced — a read-only key cannot presign an upload" do
       url =
         SigV4.presign(:put, url_for("photos", "nope.png"),

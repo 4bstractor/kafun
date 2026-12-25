@@ -211,8 +211,22 @@ defmodule Kafun.Router do
   ## Auth error mapping. Each handler calls `Auth.authorize/2` (or
   ## `Auth.authorize_service/2`) and feeds the `{:error, reason}` here.
 
-  defp auth_error(conn, :unauthenticated),
-    do: error(conn, 403, "AccessDenied", "request is not authenticated")
+  # boto3 still presigns with SigV2 unless told otherwise. We see no V4
+  # credentials in that, and "not authenticated" is a baffling answer to a
+  # URL full of signature; S3's V4-only regions say this instead.
+  defp auth_error(conn, :unauthenticated) do
+    if sigv2?(conn) do
+      error(
+        conn,
+        400,
+        "InvalidRequest",
+        "The authorization mechanism you have provided is not supported. " <>
+          "Please use AWS4-HMAC-SHA256 (in boto3: Config(signature_version=\"s3v4\"))."
+      )
+    else
+      error(conn, 403, "AccessDenied", "request is not authenticated")
+    end
+  end
 
   defp auth_error(conn, :unknown_key),
     do: error(conn, 403, "InvalidAccessKeyId", "access key not recognised")
@@ -243,6 +257,13 @@ defmodule Kafun.Router do
 
   defp auth_error(conn, :forbidden),
     do: error(conn, 403, "AccessDenied", "insufficient permissions for this action")
+
+  defp sigv2?(conn) do
+    conn = Plug.Conn.fetch_query_params(conn)
+
+    Map.has_key?(conn.query_params, "AWSAccessKeyId") or
+      match?(["AWS " <> _ | _], Plug.Conn.get_req_header(conn, "authorization"))
+  end
 
   ## Method dispatchers — branch on multipart query params.
 
