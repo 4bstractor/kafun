@@ -12,6 +12,17 @@ defmodule Kafun.Admin.BucketLive do
 
   @page_size 100
 
+  # `?sort=` values. No param is the key order S3 lists in, which is the only
+  # one the index can page through without reading the whole folder.
+  @sorts %{
+    "" => {:name, :asc},
+    "name-desc" => {:name, :desc},
+    "size-desc" => {:size, :desc},
+    "size-asc" => {:size, :asc},
+    "modified-desc" => {:mtime, :desc},
+    "modified-asc" => {:mtime, :asc}
+  }
+
   @impl true
   def mount(%{"bucket" => bucket}, _session, socket) do
     if Index.bucket_exists?(bucket) do
@@ -24,6 +35,7 @@ defmodule Kafun.Admin.BucketLive do
           bucket: bucket,
           prefix: "",
           q: "",
+          sort: "",
           upload_prefix: "",
           notice: nil,
           page_size_label: @page_size,
@@ -34,8 +46,8 @@ defmodule Kafun.Admin.BucketLive do
           cursor: nil,
           next_cursor: nil,
           back: [],
+          rows: [],
           entries: [],
-          common_prefixes: [],
           truncated: false,
           selected: MapSet.new()
         )
@@ -59,6 +71,7 @@ defmodule Kafun.Admin.BucketLive do
     prefix = Map.get(params, "prefix", "")
     q = Map.get(params, "q", "")
     q = if is_binary(q), do: q, else: ""
+    sort = if is_map_key(@sorts, params["sort"]), do: params["sort"], else: ""
 
     # `after` is the same opaque token the S3 listing uses as its
     # continuation-token: the inclusive lower bound of this page. Living in
@@ -71,12 +84,15 @@ defmodule Kafun.Admin.BucketLive do
 
     socket =
       socket
-      |> assign(back: back_stack(socket.assigns, prefix, q, cursor))
+      |> assign(back: back_stack(socket.assigns, {prefix, q, sort}, cursor))
       |> then(fn s ->
         # Searching or paging must not reset a destination typed by hand.
         if prefix == s.assigns.prefix, do: s, else: assign(s, upload_prefix: prefix)
       end)
-      |> assign(prefix: prefix, q: q, cursor: cursor)
+      |> assign(prefix: prefix, q: q, sort: sort, cursor: cursor)
+      # What links are built from, on its own so that an upload's progress
+      # ticks don't re-send every one of them.
+      |> assign(view: %{bucket: socket.assigns.bucket, prefix: prefix, q: q, sort: sort})
       |> load_page(prefix)
 
     {:noreply, socket}
@@ -84,20 +100,20 @@ defmodule Kafun.Admin.BucketLive do
 
   # Cursors of the pages before this one, oldest first (`nil` = page 1), so
   # "Previous" is a plain link. Kept in step with every kind of move:
-  #   * new folder or search, or page 1 → empty
+  #   * new folder, search or order, or page 1 → empty
   #   * a cursor already in the list    → a step back (button or browser): truncate
   #   * the page we said came next      → a step forward: append where we were
-  #   * anything else — a pasted link, a reload, or arriving in a folder or
-  #     search already past its page 1 — → :unknown; offer "First page" instead
+  #   * anything else — a pasted link, a reload, or arriving in a folder,
+  #     search or order already past its page 1 — → :unknown; offer "First page" instead
   #
   # A fresh mount has listed nothing yet (mount leaves that to handle_params,
   # which knows the URL's prefix), so a reload of any later page is :unknown.
   # Listing the bucket root in mount used to make a reload of page 3 inside
   # a folder look like a new folder visit, i.e. page 1.
-  defp back_stack(assigns, prefix, q, cursor) do
+  defp back_stack(assigns, view, cursor) do
     cond do
       cursor == nil -> []
-      prefix != assigns.prefix or q != assigns.q -> :unknown
+      view != {assigns.prefix, assigns.q, assigns.sort} -> :unknown
       is_list(assigns.back) and cursor in assigns.back ->
         Enum.take_while(assigns.back, &(&1 != cursor))
 
@@ -121,13 +137,12 @@ defmodule Kafun.Admin.BucketLive do
   # throw the operator back to page 1. Refining a search replaces the history
   # entry, so Back leaves the search instead of replaying each keystroke.
   def handle_event("search", %{"q" => q}, socket) do
-    %{bucket: bucket, prefix: prefix, q: current} = socket.assigns
+    current = socket.assigns.q
 
     if q == current do
       {:noreply, socket}
     else
-      {:noreply,
-       push_patch(socket, to: page_path(bucket, prefix, q, nil), replace: current != "")}
+      {:noreply, push_patch(socket, to: view_path(socket.assigns, q: q), replace: current != "")}
     end
   end
 
@@ -553,28 +568,40 @@ defmodule Kafun.Admin.BucketLive do
   # acting on page 3 leaves you on page 3. `prefix` changes only through
   # handle_params, which resets the cursor first.
   defp load_page(socket, prefix) do
-    %{bucket: bucket, q: q, cursor: cursor} = socket.assigns
+    %{bucket: bucket, q: q, sort: sort, cursor: cursor} = socket.assigns
     opts = [prefix: prefix, max_keys: @page_size]
     opts = if cursor, do: [{:continuation, cursor} | opts], else: opts
 
-    # Results are flat: a match three folders down is a row, not a folder.
-    {entries, common_prefixes, truncated?, next} =
-      if q == "" do
-        Index.list(bucket, [{:delimiter, "/"} | opts])
-      else
-        {entries, truncated?, next} = Index.search(bucket, q, opts)
-        {entries, [], truncated?, next}
+    # Search results are flat: a match three folders down is a row, not a folder.
+    {rows, truncated?, next} =
+      cond do
+        sort != "" ->
+          {by, dir} = Map.fetch!(@sorts, sort)
+          Index.list_sorted(bucket, by, dir, [{:search, q} | opts])
+
+        q != "" ->
+          Index.search(bucket, q, opts)
+
+        true ->
+          {entries, common_prefixes, truncated?, next} =
+            Index.list(bucket, [{:delimiter, "/"} | opts])
+
+          folders = for p <- common_prefixes, do: %{key: p, folder?: true, size: nil, mtime: nil}
+          {folders ++ entries, truncated?, next}
       end
 
     socket
     |> assign(
-      entries: entries,
-      common_prefixes: common_prefixes,
+      rows: rows,
+      # The rows that are objects: what can be selected and deleted.
+      entries: Enum.reject(rows, &folder?/1),
       truncated: truncated?,
       next_cursor: if(truncated?, do: next)
     )
     |> select(socket.assigns.selected)
   end
+
+  defp folder?(row), do: Map.get(row, :folder?, false)
 
   # Only rows on the page can be selected, so "Delete selected" never
   # removes something the operator can't see. Every reload goes through
@@ -597,23 +624,68 @@ defmodule Kafun.Admin.BucketLive do
   # empty one: step back a page, or to the first if we don't know the way.
   defp reload_after_delete(socket) do
     socket = load_page(socket, socket.assigns.prefix)
-    %{bucket: bucket, prefix: prefix, q: q, cursor: cursor, back: back} = socket.assigns
+    %{rows: rows, cursor: cursor, back: back} = socket.assigns
 
-    if cursor != nil and socket.assigns.entries == [] and socket.assigns.common_prefixes == [] do
+    if cursor != nil and rows == [] do
       previous = if is_list(back), do: List.last(back)
-      push_patch(socket, to: page_path(bucket, prefix, q, previous))
+      push_patch(socket, to: view_path(socket.assigns, cursor: previous))
     else
       socket
     end
   end
 
-  defp page_path(bucket, prefix, q, cursor) do
+  # A link to this view with some of it changed. The page is the one thing
+  # not carried over: a cursor means nothing in another folder or order.
+  defp view_path(assigns, changes) do
+    view = assigns |> Map.take([:prefix, :q, :sort]) |> Map.put(:cursor, nil) |> Map.merge(Map.new(changes))
+
     params =
-      for {k, v} <- [prefix: prefix, q: q, after: cursor && S3XML.token_encode(cursor)],
+      for {k, v} <- [
+            prefix: view.prefix,
+            q: view.q,
+            sort: view.sort,
+            after: view.cursor && S3XML.token_encode(view.cursor)
+          ],
           v not in [nil, ""],
           do: {k, v}
 
-    ~p"/buckets/#{bucket}?#{params}"
+    ~p"/buckets/#{assigns.bucket}?#{params}"
+  end
+
+  # Clicking the column in use flips it. Otherwise sizes and dates start from
+  # the end people look for: largest, newest.
+  defp next_sort(sort, column) do
+    {first, second} =
+      case column do
+        :name -> {"", "name-desc"}
+        :size -> {"size-desc", "size-asc"}
+        :mtime -> {"modified-desc", "modified-asc"}
+      end
+
+    if sort == first, do: second, else: first
+  end
+
+  defp sort_direction(sort, column) do
+    case Map.fetch!(@sorts, sort) do
+      {^column, dir} -> dir
+      _ -> nil
+    end
+  end
+
+  attr :column, :atom, required: true
+  attr :view, :map, required: true
+  attr :class, :string, default: nil
+  slot :inner_block, required: true
+
+  defp sort_header(assigns) do
+    assigns = assign(assigns, dir: sort_direction(assigns.view.sort, assigns.column))
+
+    ~H"""
+    <th class={["sortable", @class]}
+        aria-sort={%{asc: "ascending", desc: "descending"}[@dir]}>
+      <.link patch={view_path(@view, sort: next_sort(@view.sort, @column))}>{render_slot(@inner_block)}{%{asc: " ▲", desc: " ▼"}[@dir]}</.link>
+    </th>
+    """
   end
 
   defp root, do: Application.fetch_env!(:kafun, :root)
@@ -645,9 +717,9 @@ defmodule Kafun.Admin.BucketLive do
     ~H"""
     <div class="breadcrumbs">
       <.link navigate={~p"/buckets"}>buckets</.link>
-      <.link patch={~p"/buckets/#{@bucket}"}>{@bucket}</.link>
+      <.link patch={view_path(@view, prefix: "", q: "")}>{@bucket}</.link>
       <%= for seg <- prefix_segments(@prefix) do %>
-        <.link patch={~p"/buckets/#{@bucket}?prefix=#{seg.path}"}>{seg.label}</.link>
+        <.link patch={view_path(@view, prefix: seg.path, q: "")}>{seg.label}</.link>
       <% end %>
     </div>
 
@@ -659,7 +731,7 @@ defmodule Kafun.Admin.BucketLive do
 
     <%= if parent = parent_prefix(@prefix) do %>
       <p>
-        <.link patch={~p"/buckets/#{@bucket}?prefix=#{parent}"}>↰ up one level</.link>
+        <.link patch={view_path(@view, prefix: parent, q: "")}>↰ up one level</.link>
       </p>
     <% end %>
 
@@ -737,10 +809,10 @@ defmodule Kafun.Admin.BucketLive do
       <input type="search" name="q" value={@q} phx-debounce="300" autocomplete="off" maxlength="1024"
              aria-label="Search keys"
              placeholder={if @prefix == "", do: "Search keys in this bucket", else: "Search keys under #{@prefix}"} />
-      <.link :if={@q != ""} class="btn" patch={page_path(@bucket, @prefix, "", nil)}>Clear</.link>
+      <.link :if={@q != ""} class="btn" patch={view_path(@view, q: "")}>Clear</.link>
     </form>
 
-    <%= if @entries == [] and @common_prefixes == [] and @cursor == nil do %>
+    <%= if @rows == [] and @cursor == nil do %>
       <div class="empty">
         {if @q == "", do: "No objects under this prefix.", else: "No keys here contain “#{@q}”."}
       </div>
@@ -763,26 +835,24 @@ defmodule Kafun.Admin.BucketLive do
                        checked={@entries != [] and MapSet.size(@selected) == length(@entries)}
                        aria-label="Select every object on this page" />
               </th>
-              <th>Key</th>
-              <th>Modified</th>
-              <th class="num">Size</th>
+              <.sort_header column={:name} view={@view}>Key</.sort_header>
+              <.sort_header column={:mtime} view={@view}>Modified</.sort_header>
+              <.sort_header column={:size} view={@view} class="num">Size</.sort_header>
               <th></th>
             </tr>
           </thead>
           <tbody>
-            <%= for cp <- @common_prefixes do %>
-              <tr>
+            <%= for e <- @rows do %>
+              <tr :if={folder?(e)}>
                 <td></td>
                 <td>
-                  📁 <.link patch={~p"/buckets/#{@bucket}?prefix=#{cp}"}>{relative_label(cp, @prefix)}</.link>
+                  📁 <.link patch={view_path(@view, prefix: e.key, q: "")}>{relative_label(e.key, @prefix)}</.link>
                 </td>
-                <td>—</td>
-                <td class="num">—</td>
+                <td>{if e.mtime, do: format_date(e.mtime), else: "—"}</td>
+                <td class="num">{if e.size, do: humanize_bytes(e.size), else: "—"}</td>
                 <td></td>
               </tr>
-            <% end %>
-            <%= for e <- @entries do %>
-              <tr>
+              <tr :if={not folder?(e)}>
                 <td class="select">
                   <input type="checkbox" id={select_id(e.key)} name="keys[]" value={e.key}
                          checked={MapSet.member?(@selected, e.key)}
@@ -810,15 +880,15 @@ defmodule Kafun.Admin.BucketLive do
           <%= cond do %>
             <% @cursor == nil -> %>
             <% is_list(@back) -> %>
-              <.link class="btn" patch={page_path(@bucket, @prefix, @q, List.last(@back))}>← Previous</.link>
+              <.link class="btn" patch={view_path(@view, cursor: List.last(@back))}>← Previous</.link>
             <% true -> %>
-              <.link class="btn" patch={page_path(@bucket, @prefix, @q, nil)}>⇤ First page</.link>
+              <.link class="btn" patch={view_path(@view, [])}>⇤ First page</.link>
           <% end %>
           <span style="color: #8b949e;">
             <%= if is_list(@back) do %>Page {length(@back) + 1} · <% end %>{@page_size_label} per page
           </span>
           <%= if @truncated do %>
-            <.link class="btn" patch={page_path(@bucket, @prefix, @q, @next_cursor)}>Next →</.link>
+            <.link class="btn" patch={view_path(@view, cursor: @next_cursor)}>Next →</.link>
           <% end %>
         </nav>
       <% end %>

@@ -585,6 +585,75 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive sorting (tame #92)" do
+    setup do
+      for i <- 100..249, do: :ok = Index.put("upbucket", "k#{i}", i, "e", nil, i)
+      :ok = Index.put("upbucket", "big/a", 5000, "e", nil, 7)
+      :ok = Index.put("upbucket", "big/deep/b", 6000, "e", nil, 9)
+      :ok
+    end
+
+    defp header(lv, text), do: lv |> element("th a", text) |> render_click()
+    # Every row's first link text, folders included, in order.
+    defp listed(html), do: Regex.scan(~r|<td>\s*(?:📁 )?<a[^>]*>([^<]+)</a>|u, html, capture: :all_but_first) |> List.flatten()
+
+    test "clicking a header sorts the whole folder, clicking again flips it" do
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket")
+      assert Enum.take(listed(html), 2) == ["big/", "k100"]
+      assert html =~ ~s(aria-sort="ascending")
+
+      html = header(lv, "Size")
+      assert_patch(lv, "/buckets/upbucket?sort=size-desc")
+      # The folder ranks by its total; k249 is from what was page 2.
+      assert Enum.take(listed(html), 2) == ["big/", "k249"]
+      assert html =~ "10.7 KiB" and html =~ "Size ▼"
+
+      html = header(lv, "Size")
+      assert Enum.take(listed(html), 2) == ["k100", "k101"]
+
+      html = header(lv, "Modified")
+      assert hd(listed(html)) == "k249"
+      html = header(lv, "Key")
+      assert hd(listed(html)) == "big/"
+      html = header(lv, "Key")
+      assert Enum.take(listed(html), 2) == ["k249", "k248"]
+    end
+
+    test "sorted pages follow on, and Previous, reload and a new order behave" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?sort=size-desc")
+      html = next(lv)
+      page2 = assert_patch(lv)
+      assert page2 =~ "sort=size-desc" and page2 =~ "after="
+      assert hd(listed(html)) == "k150" and List.last(listed(html)) == "k100"
+      assert html =~ "Page 2"
+      assert hd(listed(prev(lv))) == "big/"
+
+      {:ok, lv, html} = live(build_conn(), page2)
+      assert hd(listed(html)) == "k150" and html =~ "First page"
+      html = header(lv, "Modified")
+      assert hd(listed(html)) == "k249" and html =~ "Page 1"
+    end
+
+    test "the order carries into folders and searches, and bulk delete works in it" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?sort=size-desc")
+      html = lv |> element("td a", "big/") |> render_click()
+      assert listed(html) == ["deep/", "a"] and html =~ "Size ▼"
+      html = lv |> element(".breadcrumbs a", "upbucket") |> render_click()
+      assert Enum.take(listed(html), 2) == ["big/", "k249"]
+
+      search(lv, "k1")
+      assert hd(listed(render(lv))) == "k199"
+      lv |> form("#objects-form") |> render_change(%{"keys" => ["k199", "k198"]})
+      html = lv |> element("button", "Delete selected") |> render_click()
+      assert html =~ "deleted 2 objects" and hd(listed(html)) == "k197"
+    end
+
+    test "an unknown order in the URL is ignored" do
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket?sort=evil")
+      assert Enum.take(listed(html), 2) == ["big/", "k100"]
+    end
+  end
+
   describe "BucketLive row labels" do
     test "a folder with a non-ASCII name does not eat the start of its keys" do
       :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)
