@@ -251,6 +251,20 @@ defmodule Kafun.Admin.BucketLive do
     {:noreply, socket |> load_perms() |> assign(notice: notice)}
   end
 
+  def handle_event("set_cache_control", %{"value" => value}, socket) do
+    value = String.trim(value)
+
+    notice =
+      case Index.set_bucket_default_cache_control(socket.assigns.bucket, value) do
+        :ok when value == "" -> {:info, "default Cache-Control cleared"}
+        :ok -> {:info, "default Cache-Control set to #{value}"}
+        {:error, :invalid} -> {:error, "#{inspect(value)} is not a valid Cache-Control value; nothing changed"}
+      end
+
+    # The field shows what was typed even when refused, so it can be corrected.
+    {:noreply, assign(socket, notice: notice, cache_control_field: value)}
+  end
+
   def handle_event("add_grant", %{"access_key_id" => key_id, "permission" => perm}, socket) do
     cond do
       key_id == "" ->
@@ -500,6 +514,7 @@ defmodule Kafun.Admin.BucketLive do
 
     assign(socket,
       public_read: Index.bucket_public_read?(bucket),
+      cache_control_field: Index.bucket_default_cache_control(bucket),
       grants: Index.list_bucket_grants(bucket),
       available_keys:
         Index.list_access_keys() |> Enum.filter(&(&1.status == :active))
@@ -808,6 +823,29 @@ defmodule Kafun.Admin.BucketLive do
         </nav>
       <% end %>
     <% end %>
+
+    <h2>Caching</h2>
+
+    <div class="perms-block">
+      <form id="cache-form" class="row" phx-submit="set_cache_control">
+        <label for="cache-control">Default <code>Cache-Control</code></label>
+        <input type="text" id="cache-control" name="value" value={@cache_control_field}
+               list="cache-control-presets" autocomplete="off" maxlength="256" style="max-width: 420px;"
+               placeholder="(none: browsers check back every time)" />
+        <datalist id="cache-control-presets">
+          <option value="public, max-age=3600">An hour</option>
+          <option value="public, max-age=86400">A day</option>
+          <option value="public, max-age=31536000, immutable">For good: names are never reused</option>
+        </datalist>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </form>
+      <p style="color: #8b949e; font-size: 0.85rem; margin-bottom: 0;">
+        Sent with every object here that was uploaded without its own caching headers, including
+        ones already stored. Browsers keep their copy until it runs out, so if this bucket replaces
+        objects under the same name, keep it short: shortening it later doesn't reach copies
+        already cached.
+      </p>
+    </div>
 
     <h2>Permissions</h2>
 

@@ -2341,6 +2341,9 @@ defmodule KafunTest do
         CREATE TABLE uploads (upload_id TEXT PRIMARY KEY, bucket TEXT NOT NULL,
           key TEXT NOT NULL, content_type TEXT, initiated_at INTEGER NOT NULL,
           meta TEXT NOT NULL DEFAULT '{}') WITHOUT ROWID;
+        CREATE TABLE buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL,
+          public_read INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        INSERT INTO buckets VALUES ('old', 0, 1);
         INSERT INTO objects VALUES ('old', 'k', 3, 'e', 'text/plain', 0, '{}');
         INSERT INTO uploads VALUES ('OLDUP', 'old', 'k', NULL, 0, '{}');
         """)
@@ -2350,7 +2353,10 @@ defmodule KafunTest do
       stop_supervised!(Index)
       start_supervised!({Index, db_path: legacy})
 
-      assert {:ok, %{size: 3, headers: %{}}} = Index.get("old", "k")
+      assert {:ok, %{size: 3, headers: %{}, default_cache_control: ""}} = Index.get("old", "k")
+      assert Index.bucket_public_read?("old")
+      :ok = Index.set_bucket_default_cache_control("old", "max-age=60")
+      assert {:ok, %{default_cache_control: "max-age=60"}} = Index.get("old", "k")
       assert {:ok, %{headers: %{}}} = Index.get_upload("OLDUP")
     end
 
@@ -3208,6 +3214,59 @@ defmodule KafunTest do
       conn = Plug.Test.conn(:get, "/art/r") |> Plug.Conn.put_req_header("range", "bytes=0-3") |> call()
       assert conn.status == 206
       assert hdr(conn, "cache-control") == [@immutable]
+    end
+
+    test "a bucket default covers objects without a lifetime, on every kind of answer" do
+      put_with("plain", [], "0123456789")
+      put_with("own", [{"cache-control", "no-store"}])
+      put_with("dated", [{"expires", "Thu, 01 Dec 2027 16:00:00 GMT"}])
+
+      get = fn key, headers ->
+        Enum.reduce(headers, Plug.Test.conn(:get, "/art/#{key}"), fn {k, v}, c -> Plug.Conn.put_req_header(c, k, v) end)
+        |> call()
+      end
+
+      [plug_default] = hdr(get.("plain", []), "cache-control")
+      :ok = Index.set_bucket_default_cache_control("art", "public, max-age=60")
+
+      full = get.("plain", [])
+      assert hdr(full, "cache-control") == ["public, max-age=60"]
+      part = get.("plain", [{"range", "bytes=0-3"}])
+      assert {part.status, hdr(part, "cache-control")} == {206, ["public, max-age=60"]}
+      cond = get.("plain", [{"if-none-match", hd(hdr(full, "etag"))}])
+      assert {cond.status, hdr(cond, "cache-control")} == {304, ["public, max-age=60"]}
+      head = Plug.Test.conn(:head, "/art/plain") |> call()
+      assert hdr(head, "cache-control") == ["public, max-age=60"]
+
+      assert hdr(get.("own", []), "cache-control") == ["no-store"]
+      assert hdr(get.("dated", []), "cache-control") == [plug_default]
+
+      missing = get.("nope", [])
+      assert {missing.status, hdr(missing, "cache-control")} == {404, [plug_default]}
+
+      :ok = Index.set_bucket_default_cache_control("art", "")
+      assert hdr(get.("plain", []), "cache-control") == [plug_default]
+    end
+
+    test "a copy leaves its source bucket's default behind" do
+      Plug.Test.conn(:put, "/other") |> call()
+      put_with("plain", [])
+      :ok = Index.set_bucket_default_cache_control("art", "max-age=60")
+
+      copy =
+        Plug.Test.conn(:put, "/other/copied")
+        |> Plug.Conn.put_req_header("x-amz-copy-source", "/art/plain")
+        |> call()
+
+      assert copy.status == 200
+      assert {:ok, %{headers: h, default_cache_control: ""}} = Index.get("other", "copied")
+      assert h == %{}
+    end
+
+    test "an invalid bucket default is refused and changes nothing" do
+      :ok = Index.set_bucket_default_cache_control("art", "max-age=60")
+      assert Index.set_bucket_default_cache_control("art", "max-age=1\r\nx: y") == {:error, :invalid}
+      assert Index.bucket_default_cache_control("art") == "max-age=60"
     end
 
     test "the rest of the set round-trips" do

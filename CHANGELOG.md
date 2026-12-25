@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Upgrading:** no manual step. One column (`buckets.default_cache_control`)
+is added automatically on first boot. Rolling back is safe; older versions
+ignore it.
+
 ### Added
 
+- **A default `Cache-Control` per bucket**, set under "Caching" on the
+  bucket's page. It is sent with every object that was uploaded without
+  `Cache-Control` or `Expires`, including those already stored, and takes
+  effect as soon as you save it. An object's own headers always win.
 - **A guide to presigned URLs**, [docs/presigned-urls.md](./docs/presigned-urls.md):
   creating and using them, limiting what the uploader can do, large
   files, and what each error means.
