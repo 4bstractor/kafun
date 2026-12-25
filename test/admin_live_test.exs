@@ -654,6 +654,90 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive folder operations (tame #94)" do
+    setup do
+      start_supervised!(Kafun.FolderJob)
+      root = Application.fetch_env!(:kafun, :root)
+
+      for k <- ~w(top.txt old/1.txt old/sub/2.txt taken/1.txt) do
+        File.write!(Path.join(root, "src"), k)
+        {:ok, size, etag} = Kafun.Storage.import_file(root, "upbucket", k, Path.join(root, "src"))
+        :ok = Index.put("upbucket", k, size, etag, "text/plain", 0)
+      end
+
+      Kafun.FolderJob.subscribe()
+      :ok
+    end
+
+    defp all_keys, do: Index.list("upbucket", []) |> elem(0) |> Enum.map(& &1.key)
+    defp click(lv, text), do: lv |> element("button", text) |> render_click()
+    defp check(lv, to), do: lv |> form("#folder-move-form", to: to) |> render_submit()
+
+    defp job_done(lv) do
+      assert_receive {:folder_job, %{state: s}} when s != :running, 5000
+      render(lv)
+    end
+
+    test "rename: check, then move" do
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket?prefix=old%2F")
+      refute html =~ "folder-panel"
+      click(lv, "Rename or move folder")
+      html = check(lv, "new/name")
+      assert html =~ "2 files, 22 B" and html =~ "new/name/"
+      assert all_keys() == ~w(old/1.txt old/sub/2.txt taken/1.txt top.txt)
+
+      click(lv, "Move 2 files")
+      html = job_done(lv)
+      assert html =~ "Moved 2 files: old/ to new/name/" and html =~ "No objects under this prefix"
+      assert all_keys() == ~w(new/name/1.txt new/name/sub/2.txt taken/1.txt top.txt)
+
+      html = lv |> element("#folder-job a", "Open new/name/") |> render_click()
+      assert html =~ "1.txt" and html =~ "sub/"
+      refute click(lv, "Dismiss") =~ "folder-job"
+    end
+
+    test "clashes are listed, with nothing to click; editing the path drops the plan" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?prefix=old%2F")
+      click(lv, "Rename or move folder")
+      html = check(lv, "taken")
+      assert html =~ "Nothing was moved" and html =~ "taken/1.txt"
+      refute has_element?(lv, "button[phx-click=folder-move]")
+      # Not even by hand.
+      render_click(lv, "folder-move", %{})
+      assert all_keys() == ~w(old/1.txt old/sub/2.txt taken/1.txt top.txt)
+
+      check(lv, "fine")
+      assert has_element?(lv, "button[phx-click=folder-move]")
+      lv |> form("#folder-move-form", to: "finer") |> render_change()
+      refute has_element?(lv, "button[phx-click=folder-move]")
+      assert check(lv, "old/deeper") =~ "moved into itself"
+    end
+
+    test "delete needs the folder's name" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?prefix=old%2F")
+      assert click(lv, "Delete folder") =~ "2 files, 22 B"
+
+      for wrong <- ["", "Old", "taken"] do
+        assert lv |> form("#folder-delete-form", name: wrong) |> render_submit() =~ "nothing was deleted"
+      end
+
+      assert length(all_keys()) == 4
+      lv |> form("#folder-delete-form", name: "old") |> render_submit()
+      assert job_done(lv) =~ "Deleted 2 files: old/"
+      assert all_keys() == ~w(taken/1.txt top.txt)
+    end
+
+    test "the bucket itself has no such buttons, and the panel closes on leaving the folder" do
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket")
+      refute html =~ "Delete folder" or html =~ "Rename or move folder"
+
+      render_patch(lv, "/buckets/upbucket?prefix=old%2F")
+      click(lv, "Delete folder")
+      refute render_patch(lv, "/buckets/upbucket?prefix=taken%2F") =~ "folder-panel"
+      assert length(all_keys()) == 4
+    end
+  end
+
   describe "BucketLive row labels" do
     test "a folder with a non-ASCII name does not eat the start of its keys" do
       :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)

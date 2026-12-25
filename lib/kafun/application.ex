@@ -27,6 +27,7 @@ defmodule Kafun.Application do
            interval_ms: gc_interval_ms,
            abandon_after_seconds: gc_abandon_after,
            blob_grace_seconds: gc_blob_grace},
+          Kafun.FolderJob,
           {Bandit, plug: Kafun.Router, port: port, ip: parse_ip(host)},
           Kafun.Admin.Endpoint
         ]

@@ -216,6 +216,34 @@ defmodule Kafun.Storage do
     String.to_integer(hex, 16)
   end
 
+  @doc """
+  Unlink `path` only if it is still the file with this `inode`.
+
+  A plain check-then-delete could remove a blob a PUT renamed into place in
+  between. So move it aside first, atomically, look at what we got, and put it
+  back if it isn't ours (unless an even newer one has already taken the spot).
+  """
+  @spec unlink_if(Path.t(), non_neg_integer()) :: :ok
+  def unlink_if(path, inode) do
+    aside = path <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+
+    with {:ok, %{inode: ^inode}} <- File.stat(path),
+         :ok <- :file.rename(path, aside) do
+      case File.stat(aside) do
+        {:ok, %{inode: ^inode}} ->
+          :file.delete(aside)
+
+        _ ->
+          case :file.make_link(aside, path) do
+            r when r in [:ok, {:error, :eexist}] -> :file.delete(aside)
+            _ -> :file.rename(aside, path)
+          end
+      end
+    end
+
+    :ok
+  end
+
   @spec delete(Path.t(), String.t(), String.t()) :: :ok
   def delete(root, bucket, key) do
     _ = :file.delete(blob_path(root, bucket, key))

@@ -121,6 +121,24 @@ defmodule Kafun.Index do
     do: GenServer.call(@name, {:search, bucket, term, opts})
 
   @doc """
+  Re-key rows: `[{%{key:, etag:, size:, mtime:}, new_key}]`. Everything else on
+  the row, mtime included, is untouched. Returns one boolean per row: false
+  if the row is no longer the one described, or `new_key` exists.
+
+  One transaction, fsynced before this returns, because the caller goes on to
+  remove the old blob paths. The index normally runs `synchronous = NORMAL`,
+  where a power cut can undo the latest commits; here that would bring back
+  rows whose files are gone.
+  """
+  @spec rekey(String.t(), [{map(), String.t()}]) :: [boolean()]
+  def rekey(bucket, moves), do: GenServer.call(@name, {:rekey, bucket, moves}, 30_000)
+
+  @doc "Delete the rows that are still as described. As `rekey/2` otherwise."
+  @spec delete_unchanged(String.t(), [map()]) :: [boolean()]
+  def delete_unchanged(bucket, files),
+    do: GenServer.call(@name, {:delete_unchanged, bucket, files}, 30_000)
+
+  @doc """
   One folder's contents in an order the key index can't give: by `:size`,
   `:mtime` or `:name`, `:asc` or `:desc`. For the admin UI.
 
@@ -557,6 +575,16 @@ defmodule Kafun.Index do
         FROM objects WHERE bucket = ? AND key = ?
         """),
       delete: prep(conn, "DELETE FROM objects WHERE bucket = ? AND key = ?"),
+      delete_unchanged:
+        prep(conn, """
+        DELETE FROM objects WHERE bucket = ? AND key = ? AND etag = ? AND size = ? AND mtime = ?
+        """),
+      rekey:
+        prep(conn, """
+        UPDATE objects SET key = ?6
+        WHERE bucket = ?1 AND key = ?2 AND etag = ?3 AND size = ?4 AND mtime = ?5
+          AND NOT EXISTS (SELECT 1 FROM objects WHERE bucket = ?1 AND key = ?6)
+        """),
       ensure_bucket:
         prep(conn, "INSERT OR IGNORE INTO buckets (name, created_at) VALUES (?, ?)"),
       list_buckets: prep(conn, "SELECT name, created_at FROM buckets ORDER BY name"),
@@ -1083,6 +1111,16 @@ defmodule Kafun.Index do
     {:reply, {entries, more != [], next}, state}
   end
 
+  def handle_call({:rekey, bucket, moves}, _from, state) do
+    args = for {f, to} <- moves, do: [bucket, f.key, f.etag, f.size, f.mtime, to]
+    {:reply, durably(state, :rekey, args), state}
+  end
+
+  def handle_call({:delete_unchanged, bucket, files}, _from, state) do
+    args = for f <- files, do: [bucket, f.key, f.etag, f.size, f.mtime]
+    {:reply, durably(state, :delete_unchanged, args), state}
+  end
+
   def handle_call({:list_sorted, bucket, by, dir, opts}, _from, state) do
     prefix = Keyword.get(opts, :prefix, "")
     term = Keyword.get(opts, :search, "")
@@ -1317,6 +1355,24 @@ defmodule Kafun.Index do
   end
 
   ## Internals
+
+  # Run `key` once per args list in a single fsynced transaction; whether each
+  # changed a row. Any failure crashes us, which rolls the whole batch back.
+  defp durably(state, key, args_list) do
+    :ok = Sqlite3.execute(state.conn, "PRAGMA synchronous = FULL")
+    :ok = Sqlite3.execute(state.conn, "BEGIN IMMEDIATE")
+
+    changed =
+      for args <- args_list do
+        run(state, key, args)
+        {:ok, n} = Sqlite3.changes(state.conn)
+        n == 1
+      end
+
+    :ok = Sqlite3.execute(state.conn, "COMMIT")
+    :ok = Sqlite3.execute(state.conn, "PRAGMA synchronous = NORMAL")
+    changed
+  end
 
   defp run(%State{conn: conn, stmts: stmts}, key, args) do
     s = Map.fetch!(stmts, key)
