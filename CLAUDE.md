@@ -226,7 +226,7 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 
 ## Roadmap
 
-Status as of v0.12.0 (2026-12-25): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
+Status as of v0.13.0 (2026-12-25): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
 - v0.2.1–v0.4.2: public release Phase 1, Vault encryption at rest, batched admin uploads.
 - v0.5.0–v0.6.1: presigned URLs, admin login accounts, and the end of the unverified (empty-secret) mode.
 - v0.6.2–v0.6.3: keys that need escaping work from real S3 clients, for both signatures and listings.
@@ -236,6 +236,7 @@ Status as of v0.12.0 (2026-12-25): the original roadmap is done and live on yomi
 - v0.10.0: default `Cache-Control` per bucket, the presigned URL guide, and a clear error for SigV2.
 - v0.11.0: sortable columns in the bucket browser.
 - v0.12.0: rename, move and delete whole folders.
+- v0.13.0: image grid and full-screen viewer.
 
 Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
@@ -247,7 +248,7 @@ Everything below is forward-looking. Near-term follow-ups are tracked as tame ta
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
 - Functional gaps: none on the list. (Batched drag-and-drop upload + skip reporting: done in v0.4.x. Bucket-browser pagination: done in v0.7.1. Bulk select + delete: done in v0.8.0. Key search: done in v0.9.0. Sortable columns: done in v0.11.0. Folder rename, move and delete: done in v0.12.0.)
-- Image-aware: side-by-side compare, EXIF in object detail, derived-thumbnail caching. (Grid view and full-screen viewer: done, tame #97 and #98.)
+- Image-aware: side-by-side compare, EXIF in object detail, derived-thumbnail caching. (Grid view and full-screen viewer: done in v0.13.0.)
 
 **Smaller follow-ups:**
 - LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive (uploads, grant form, pagination), ObjectLive's header handling, login and UsersLive are covered; KeysLive, UploadsLive, StatusLive and the rest of ObjectLive are still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).
