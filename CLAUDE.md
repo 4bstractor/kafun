@@ -85,7 +85,7 @@ For prod deployment see `DEPLOY.md`. The release build is `MIX_ENV=prod mix rele
 
 **Multi-Object Delete.** `POST /:bucket?delete` with a `<Delete><Object><Key>…</Key></Object>…[<Quiet>true</Quiet>]</Delete>` body (Saxy parsed via `S3XML.parse_delete_body/1`). Up to 1000 keys per request; body capped at 1 MiB. Each key is run through `Storage.valid_key?/1` and reported as either `<Deleted>` (always idempotent — deleting a non-existent key is a no-op success) or `<Error Code="InvalidKey">`. Quiet mode suppresses `<Deleted>` blocks but always emits `<Error>`. Status is always 200 even on per-key errors; clients dispatch on the response body. Telemetry: `[:kafun, :delete_objects, :stop]` with `:count`, `:deleted`, `:errors`, `:duration`.
 
-**Bucket existence gating.** `Index.bucket_exists?/1` is a prepared `SELECT 1 FROM buckets WHERE name = ? LIMIT 1` and runs in `with_object/4`, the bucket-level `GET`, the bucket-level `POST ?delete`, and `HEAD /:bucket`. Operations against a never-created bucket return `404 NoSuchBucket` instead of silently empty results or auto-creating. CreateBucket (`PUT /:bucket`) is the only path that still calls `Index.ensure_bucket/1`. Note: `Index.put/7` *also* still calls `ensure_bucket_inline` — that's intentional so direct API callers in tests work, but the router always passes through the existence guard before reaching it. **DeleteBucket** (`DELETE /:bucket`) is gated by `Index.delete_bucket/1`, which checks `bucket_has_objects` (a separate prepared statement) before issuing the row delete and returns `:not_empty` for the `BucketNotEmpty` 409. The router additionally calls `File.rmdir/1` on the bucket subdir after a successful index delete — we let it fail silently because in some test scenarios the dir was never created.
+**Bucket existence gating.** `Index.bucket_exists?/1` is a prepared `SELECT 1 FROM buckets WHERE name = ? LIMIT 1` and runs in `with_object/5`, the bucket-level `GET`, the bucket-level `POST ?delete`, and `HEAD /:bucket`. Operations against a never-created bucket return `404 NoSuchBucket` instead of silently empty results or auto-creating. CreateBucket (`PUT /:bucket`) is the only path that still calls `Index.ensure_bucket/1`. Note: `Index.put/8` *also* still calls `ensure_bucket_inline` — that's intentional so direct API callers in tests work, but the router always passes through the existence guard before reaching it. **DeleteBucket** (`DELETE /:bucket`) is gated by `Index.delete_bucket/1`, which checks `bucket_has_objects` (a separate prepared statement) before issuing the row delete and returns `:not_empty` for the `BucketNotEmpty` 409. The router additionally calls `File.rmdir/1` on the bucket subdir after a successful index delete — we let it fail silently because in some test scenarios the dir was never created.
 
 **Bucket sub-resources.** `GET /:bucket?location|acl|versioning` return minimal stubs (`us-east-1`, single FULL_CONTROL grant to a fixed `kafun` owner, empty versioning config). `?policy|cors|lifecycle|tagging` return their proper `NoSuchBucketPolicy`/`NoSuchCORSConfiguration`/`NoSuchLifecycleConfiguration`/`NoSuchTagSet` 404 error codes — boto3 expects these specific codes and silently treats them as "feature not configured." Without these branches, ListObjectsV2 would fire instead and clients would get a list of objects when they asked for a config document.
 
@@ -113,7 +113,7 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 **Access keys, grants, and the gate.** `Kafun.Auth.authorize/2` is the central inbound check. Every gated route (object-level via `with_object/5`, bucket-level inline) calls it with `action: :read | :write | :admin` and the bucket name. Flow:
 
 1. Extract SigV4 credentials from the `Authorization` header (or `X-Amz-Credential` querystring).
-2. Look up `access_keys.secret` by id. Missing → `:unknown_key`. Status revoked → `:revoked_key`. Empty secret (legacy env-bootstrap) → skip signature verification.
+2. Look up `access_keys.secret` by id. Missing → `:unknown_key`. Status revoked → `:revoked_key`. Empty secret → also `:unknown_key`: there is nothing to verify against.
 3. Verify the signature via `Kafun.Auth.SigV4.verify/2`. Mismatch → `:invalid_signature`.
 4. Look up `Index.effective_grant(key_id, bucket)` — returns the highest tier across the specific-bucket grant and the `*` global grant.
 5. Compare against the action's required tier (3-tier model: read ⊂ write ⊂ admin). Insufficient → `:forbidden`.
@@ -135,19 +135,17 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 
 **Streaming-signed payloads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`)** are deliberately rejected with 400 for verified keys — verifying them requires per-chunk signature checks during body read, which would complicate the streaming PUT path. Modern boto3 defaults to `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (which we accept) and aws-cli accepts a config flip. Reject is ~30 LOC; full implementation would be ~150.
 
-**Path traversal protection.** Same as before: `Storage.valid_key?/1` rejects empty / >1024-byte keys, control bytes, `/`-prefixed keys, and any key whose `Path.split/1` contains `.` or `..`. The validator runs in `with_object/5` alongside the bucket-existence check, so every object-level handler is gated. Same validator gates each key inside `DeleteObjects` so a batch delete can't smuggle an `../escape`.
-
 **Auth-disabled escape hatch.** `KAFUN_AUTH_DISABLED=true` short-circuits `Auth.authorize/2` and `Auth.authorize_service/2` to `:ok`. `config/test.exs` sets this true so existing unsigned-conn tests keep working without bootstrapping a key per test. In prod it's an operator recovery valve. The `auth_disabled?` env var is only read at runtime.exs when present, so the test config setting wins by default.
 
 **Origin checking on the admin LiveView socket.** Phoenix's default `check_origin` compares `Origin:` against `url: [host: "localhost"]` from compile-time config. Behind NPM with a custom hostname this rejects the upgrade and forms silently fail. `KAFUN_ADMIN_ALLOWED_ORIGINS` is the env-driven allow-list; empty disables origin checking entirely (trusted-LAN default).
 
-**Path traversal protection.** `Storage.valid_key?/1` rejects empty / >1024-byte keys, control bytes (`\0\n\r`), keys starting with `/`, and any key whose `Path.split/1` contains a `.` or `..` segment. This matters because the on-disk layout uses the raw key as the leaf filename — without validation, a key like `"../../../../tmp/pwned"` would write to `/tmp/pwned` after traversing out of `<root>/<bucket>/<aa>/<bb>/`. The validator runs in the router's `with_object/4` wrapper alongside the bucket-existence check, so every object-level handler is gated. Same validator also gates each key inside `DeleteObjects` so a batch delete can't smuggle an `../escape`.
+**Path traversal protection.** `Storage.valid_key?/1` rejects empty / >1024-byte keys, control bytes (`\0\n\r`), keys starting with `/`, and any key whose `Path.split/1` contains a `.` or `..` segment. This matters because the on-disk layout uses the raw key as the leaf filename — without validation, a key like `"../../../../tmp/pwned"` would write to `/tmp/pwned` after traversing out of `<root>/<bucket>/<aa>/<bb>/`. The validator runs in the router's `with_object/5` wrapper alongside the bucket-existence check, so every object-level handler is gated. Same validator also gates each key inside `DeleteObjects` so a batch delete can't smuggle an `../escape`.
 
 **Telemetry.** Every handler emits one terminal `[:kafun, <op>, :stop]` event with `:duration` (μs) and `:size` where applicable. Multipart family: `[:kafun, :multipart, :initiate | :upload_part | :complete | :abort]`. GC: `[:kafun, :gc, :run]`. Metadata always carries `:bucket` and `:key` for object ops (or `:upload_id` for multipart). Nothing pre-attaches — consumers call `:telemetry.attach_many/4`. Adding a new event is one line via the router's `emit/3` helper.
 
 **Test isolation.** `config/test.exs` sets `start_children?: false` so `Kafun.Application.start/2` doesn't bring up the shared Index/Bandit/GC/Admin endpoint. Tests `start_supervised!` their own Index pointing at a per-test tmp DB and start GC with `interval_ms: 0` to disable the tick. Multipart tests `Application.put_env(:kafun, :root, tmp)` to redirect the storage root. The admin endpoint's `server: …` config also keys off `start_children?`, so the test env doesn't need PubSub or a free port. If you introduce another long-lived process, gate it on the same flag.
 
-**Admin UI.** A Phoenix endpoint on a separate port (`KAFUN_ADMIN_PORT`, default 8334) serves the operator dashboard. Six LiveViews:
+**Admin UI.** A Phoenix endpoint on a separate port (`KAFUN_ADMIN_PORT`, default 8334) serves the operator dashboard. Seven LiveViews:
 
 - `BucketsLive` — list with object-count + total-size aggregations from `Index.bucket_stats/0`, public-read badges, inline create/delete.
 - `BucketLive` — paginated browser using the existing delimiter-aware listing (100 rows a page; the page is `?after=<continuation token>` in the URL, and the socket keeps earlier pages' cursors for Previous; a reload or pasted link past page 1 has no history and shows "First page" instead — `mount` deliberately lists nothing, so the first listing is always the URL's own prefix), with breadcrumbs, per-row delete, drag-and-drop upload, and an embedded **Permissions panel** (public-read toggle + per-key grants table + add-grant form pulling from `KeysLive`'s active-keys list).
@@ -157,7 +155,7 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 - `KeysLive` — `/keys` page. Generate (id+secret shown once in a green panel with "save now" warning), revoke (soft delete), edit description inline, rotate secret. Generated keys land with no grants — operator attaches per-bucket grants via `BucketLive`'s permissions panel.
 - `UsersLive` — `/users` page. Admin-UI login accounts: create, change password, delete. The last account can't be deleted (`Index.delete_admin_user/1` returns `:last_user`) — that is how an operator locks themselves out. Also states plainly when the UI is currently open, and what the other two credential paths are.
 
-Edit-metadata writes directly via `Index.put/7`, bypassing HTTP since same-key meta-only update is just an index row update. Rename is `Storage.copy_blob` + `Index.put` + `Storage.delete` + `Index.delete`. Drag-and-drop upload uses Phoenix LV's `allow_upload` primitives + a `Storage.import_file/4` helper that does the same temp+rename + inline-MD5 dance as a wire PUT.
+Edit-metadata writes directly via `Index.put/8`, bypassing HTTP since same-key meta-only update is just an index row update. Rename is `Storage.copy_blob` + `Index.put` + `Storage.delete` + `Index.delete`. Drag-and-drop upload uses Phoenix LV's `allow_upload` primitives + a `Storage.import_file/4` helper that does the same temp+rename + inline-MD5 dance as a wire PUT.
 
 **Admin UI auth model.** A login form at `/login` and a signed session cookie. HTTP Basic is gone: browsers keep no durable handle on it, so there was no sign-out, no "stay signed in", and operators ended up storing the credential in a text file to paste from — which defeats the point of having one.
 
@@ -214,14 +212,19 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 
 ## Roadmap
 
-Status as of v0.4.2 (2026-07-05): the original roadmap is done and live-verified on yomi. Public release Phase 1 shipped (v0.2.1–v0.2.2), the pre-publish polish branch merged and deployed (v0.3.0: Vault encryption at rest + admin-UI auth via access keys, both verified in prod), and the admin upload path grew unbounded batched uploads with a skipped-files report (v0.3.1–v0.4.2). Everything below is forward-looking. Near-term ops follow-ups are tracked as tame tasks (`project:kafun`); session history in tame entry 277.
+Status as of v0.7.2 (2026-12-18): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
+- v0.2.1–v0.4.2: public release Phase 1, Vault encryption at rest, batched admin uploads.
+- v0.5.0–v0.6.1: presigned URLs, admin login accounts, and the end of the unverified (empty-secret) mode.
+- v0.6.2–v0.6.3: keys that need escaping work from real S3 clients, for both signatures and listings.
+- v0.7.0–v0.7.2: stored `Cache-Control` and the other standard headers, a safer grant form, bucket-browser pagination.
+
+Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
 **Near-term (tame tasks):**
-- ~~Rotate imouto's env-bootstrapped key and sunset the `:empty_secret` bypass~~ — **done 2026-08-22.** Both env keys dealt with (one rotated on both sides, one revoked), the bypass deleted, and `KAFUN_KEYS` now requires `id:secret`. Background in tame #278 / #750: the published example credential in `kafun.migrate.ex` turned out to be the live imouto secret, not a stale one.
-- Consumers that need to deposit objects without holding a key (tame #447, gohou image-gen) mint a presigned PUT from *their own* bucket key: `boto3.generate_presigned_url("put_object", …)` or `SigV4.presign/3`. No further kafun work needed for that path; what remains is documenting the mint→PUT flow for imouto/sms-bot/susie.
+- Consumers that need to deposit objects without holding a key (tame #447, gohou image-gen) mint a presigned PUT from *their own* bucket key: `boto3.generate_presigned_url("put_object", …)` or `SigV4.presign/3`. No kafun code is needed for that path, and kage's `comfyui` backend already PUTs to such URLs. What remains is documenting the mint→PUT flow for consumers (imouto/sms-bot/susie).
 - Backup deployment on yomi: prep a sibling ZFS pool as replication target, deploy sanoid (+ syncoid send/recv) per DEPLOY.md §4. Docs are ahead of the deployment.
 
-**Tier-2 S3 wire polish (parked):** `x-amz-bucket-region` on HeadBucket, multi-range GET → `multipart/byteranges`, list-buckets pagination, object-level tagging stubs, POST-form upload, strict multi-etag `If-Match` semantics, migrator single-shot PUT 4 GiB cap. Revisit if a client surprises us. (Historical card #46.)
+**Tier-2 S3 wire polish (parked):** listed under "What's left for S3 parity" above, plus the migrator's single-shot PUT cap (4 GiB). Revisit if a client surprises us. (Historical card #46.)
 
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
@@ -229,5 +232,5 @@ Status as of v0.4.2 (2026-07-05): the original roadmap is done and live-verified
 - Image-aware: grid view for image-heavy buckets, lightbox with arrow-key nav, side-by-side compare, EXIF in object detail, derived-thumbnail caching.
 
 **Smaller follow-ups:**
-- LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive uploads covered; KeysLive/ObjectLive LV tests still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).
+- LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive (uploads, grant form, pagination), ObjectLive's header handling, login and UsersLive are covered; KeysLive, UploadsLive, StatusLive and the rest of ObjectLive are still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).
 - Bare-metal `rel/openrc/` and `rel/systemd/` siblings if shipping to non-Void targets.
