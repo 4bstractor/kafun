@@ -350,6 +350,17 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive row labels" do
+    test "a folder with a non-ASCII name does not eat the start of its keys" do
+      :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)
+      :ok = Index.put("upbucket", "écran/été/sub/x", 1, "e", nil, 0)
+
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?" <> URI.encode_query(prefix: "écran/été/"))
+      assert has_element?(lv, "td a", ~r/^\s*photo\.png\s*$/)
+      assert has_element?(lv, "td a", ~r/^\s*sub\/\s*$/)
+    end
+  end
+
   describe "admin login" do
     alias Kafun.Admin.Accounts
 

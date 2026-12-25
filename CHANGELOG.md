@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Names inside a folder with a non-ASCII name are shown in full.** The
+  admin bucket browser cut one character off the start of every row for
+  each extra byte in the folder's name (`photo.png` under `écran/` showed
+  as `hoto.png`). Only the label was wrong; links and deletes were not.
+
 ## [0.7.2] — 2026-12-18
 
 ### Fixed

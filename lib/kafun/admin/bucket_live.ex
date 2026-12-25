@@ -772,13 +772,7 @@ defmodule Kafun.Admin.BucketLive do
 
   defp relative_label(full, ""), do: full
 
-  defp relative_label(full, prefix) do
-    if String.starts_with?(full, prefix) do
-      String.slice(full, byte_size(prefix), byte_size(full) - byte_size(prefix))
-    else
-      full
-    end
-  end
+  defp relative_label(full, prefix), do: String.replace_prefix(full, prefix, "")
 
   defp prefix_segments(""), do: []
 
