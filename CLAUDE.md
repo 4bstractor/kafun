@@ -214,14 +214,19 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 
 ## Roadmap
 
-Status as of v0.4.2 (2026-07-05): the original roadmap is done and live-verified on yomi. Public release Phase 1 shipped (v0.2.1–v0.2.2), the pre-publish polish branch merged and deployed (v0.3.0: Vault encryption at rest + admin-UI auth via access keys, both verified in prod), and the admin upload path grew unbounded batched uploads with a skipped-files report (v0.3.1–v0.4.2). Everything below is forward-looking. Near-term ops follow-ups are tracked as tame tasks (`project:kafun`); session history in tame entry 277.
+Status as of v0.7.2 (2026-12-18): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
+- v0.2.1–v0.4.2: public release Phase 1, Vault encryption at rest, batched admin uploads.
+- v0.5.0–v0.6.1: presigned URLs, admin login accounts, and the end of the unverified (empty-secret) mode.
+- v0.6.2–v0.6.3: keys that need escaping work from real S3 clients, for both signatures and listings.
+- v0.7.0–v0.7.2: stored `Cache-Control` and the other standard headers, a safer grant form, bucket-browser pagination.
+
+Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
 **Near-term (tame tasks):**
-- ~~Rotate imouto's env-bootstrapped key and sunset the `:empty_secret` bypass~~ — **done 2026-08-22.** Both env keys dealt with (one rotated on both sides, one revoked), the bypass deleted, and `KAFUN_KEYS` now requires `id:secret`. Background in tame #278 / #750: the published example credential in `kafun.migrate.ex` turned out to be the live imouto secret, not a stale one.
-- Consumers that need to deposit objects without holding a key (tame #447, gohou image-gen) mint a presigned PUT from *their own* bucket key: `boto3.generate_presigned_url("put_object", …)` or `SigV4.presign/3`. No further kafun work needed for that path; what remains is documenting the mint→PUT flow for imouto/sms-bot/susie.
+- Consumers that need to deposit objects without holding a key (tame #447, gohou image-gen) mint a presigned PUT from *their own* bucket key: `boto3.generate_presigned_url("put_object", …)` or `SigV4.presign/3`. No kafun code is needed for that path, and kage's `comfyui` backend already PUTs to such URLs. What remains is documenting the mint→PUT flow for consumers (imouto/sms-bot/susie).
 - Backup deployment on yomi: prep a sibling ZFS pool as replication target, deploy sanoid (+ syncoid send/recv) per DEPLOY.md §4. Docs are ahead of the deployment.
 
-**Tier-2 S3 wire polish (parked):** `x-amz-bucket-region` on HeadBucket, multi-range GET → `multipart/byteranges`, list-buckets pagination, object-level tagging stubs, POST-form upload, strict multi-etag `If-Match` semantics, migrator single-shot PUT 4 GiB cap. Revisit if a client surprises us. (Historical card #46.)
+**Tier-2 S3 wire polish (parked):** listed under "What's left for S3 parity" above, plus the migrator's single-shot PUT cap (4 GiB). Revisit if a client surprises us. (Historical card #46.)
 
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
@@ -229,5 +234,5 @@ Status as of v0.4.2 (2026-07-05): the original roadmap is done and live-verified
 - Image-aware: grid view for image-heavy buckets, lightbox with arrow-key nav, side-by-side compare, EXIF in object detail, derived-thumbnail caching.
 
 **Smaller follow-ups:**
-- LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive uploads covered; KeysLive/ObjectLive LV tests still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).
+- LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive (uploads, grant form, pagination), ObjectLive's header handling, login and UsersLive are covered; KeysLive, UploadsLive, StatusLive and the rest of ObjectLive are still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).
 - Bare-metal `rel/openrc/` and `rel/systemd/` siblings if shipping to non-Void targets.
