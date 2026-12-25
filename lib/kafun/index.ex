@@ -102,6 +102,24 @@ defmodule Kafun.Index do
            String.t() | nil}
   def list(bucket, opts \\ []), do: GenServer.call(@name, {:list, bucket, opts})
 
+  @doc """
+  Keys containing `term`, anywhere below `:prefix`. Not an S3 operation; it
+  backs the admin UI's search box.
+
+  Matches the part of the key after the prefix, so searching for "std" inside
+  `std/` doesn't match everything there. Case is ignored for ASCII letters only
+  (SQLite's `lower()`).
+
+  This reads every key under the prefix until it has a page of matches, on the
+  one connection everything shares: about 65 ms for a miss over 127k keys on
+  yomi. Fine for a person typing; don't put it on a request path.
+
+  Options: `:prefix`, `:continuation` and `:max_keys`, as for `list/2`.
+  Returns `{entries, truncated?, next_lower_bound}`.
+  """
+  def search(bucket, term, opts \\ []) when term != "",
+    do: GenServer.call(@name, {:search, bucket, term, opts})
+
   @spec init_upload(String.t(), String.t(), String.t(), String.t() | nil,
                     %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) :: :ok
   def init_upload(upload_id, bucket, key, content_type, meta \\ %{}, headers \\ %{}) do
@@ -596,6 +614,13 @@ defmodule Kafun.Index do
         WHERE bucket = ? AND key >= ?
         ORDER BY key LIMIT ?
         """),
+      search:
+        prep(conn, """
+        SELECT key, size, etag, mtime FROM objects
+        WHERE bucket = ? AND key >= ? AND key < ?
+          AND instr(lower(substr(key, length(?) + 1)), lower(?)) > 0
+        ORDER BY key LIMIT ?
+        """),
       list_range:
         prep(conn, """
         SELECT key, size, etag, mtime FROM objects
@@ -976,6 +1001,23 @@ defmodule Kafun.Index do
 
     result = scan(state, bucket, prefix, delimiter, initial_lower, upper, max_keys)
     {:reply, result, state}
+  end
+
+  def handle_call({:search, bucket, term, opts}, _from, state) do
+    prefix = Keyword.get(opts, :prefix, "")
+    max_keys = opts |> Keyword.get(:max_keys, 1000) |> max(1) |> min(1000)
+    lower = max(opts[:continuation] || "", prefix)
+
+    # SQLite sorts every BLOB after every TEXT, so a blob is "no upper bound".
+    upper = (prefix != "" && upper_bound(prefix)) || {:blob, <<0xFF>>}
+
+    # One row beyond the page tells us whether there is a next one.
+    rows = fetch_all(state, :search, [bucket, lower, upper, prefix, term, max_keys + 1])
+    {page, more} = Enum.split(rows, max_keys)
+    entries = for [k, sz, etag, mt] <- page, do: %{key: k, size: sz, etag: etag, mtime: mt}
+    next = if more != [], do: List.last(entries).key <> <<0>>
+
+    {:reply, {entries, more != [], next}, state}
   end
 
   def handle_call({:init_upload, id, b, k, ct, meta, headers}, _from, state) do

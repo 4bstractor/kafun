@@ -41,7 +41,9 @@
       .btn-danger:hover { background: #6e2c2c; color: #fff; }
       .btn-primary { color: #fff; border-color: #2ea043; background: #238636; }
       .btn-primary:hover { background: #2ea043; }
-      input[type="text"], input[type="password"], textarea {
+      .search-row { margin-bottom: 0.75rem; flex-wrap: nowrap; }
+      .search-row input { max-width: 480px; }
+      input[type="text"], input[type="password"], input[type="search"], textarea {
         background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
         padding: 0.4rem 0.6rem; border-radius: 6px; font: inherit; width: 100%; }
       .breadcrumbs { color: #8b949e; margin-bottom: 1rem; }
@@ -200,6 +202,13 @@
             this.lvInput.dispatchEvent(new Event("change", {bubbles: true}))
           }
         }
+
+        // LiveView never overwrites a focused input, so Back out of a search
+        // would leave the old term sitting above an unfiltered list.
+        window.addEventListener("popstate", () => {
+          const el = document.activeElement
+          if (el && el.matches("#search-form input")) el.blur()
+        })
 
         let liveSocket = new window.LiveView.LiveSocket("/live", window.Phoenix.Socket, {
           params: { _csrf_token: document.querySelector("meta[name='csrf-token']").content },

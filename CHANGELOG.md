@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Search in the admin bucket browser.** Finds keys containing the text
+  you type, in the folder you are in and every folder below it, ignoring
+  case (for unaccented letters). The search is part of the URL, and
+  paging, reloading, and selecting and deleting all work on the results.
+
+### Fixed
+
+- **Paging no longer resets the "Upload to prefix" box** in the admin
+  bucket browser. It only changes when you change folder.
+
 ## [0.8.0] — 2026-12-24
 
 ### Added
