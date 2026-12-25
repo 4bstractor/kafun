@@ -464,6 +464,82 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive search (tame #93)" do
+    setup do
+      for i <- 100..249, do: :ok = Index.put("upbucket", "p/sub/cat#{i}", 1, "e", nil, 0)
+      for k <- ~w(Cat.png dog.png p/dog.txt), do: :ok = Index.put("upbucket", k, 1, "e", nil, 0)
+      :ok
+    end
+
+    defp search(lv, q), do: lv |> form("#search-form", q: q) |> render_change()
+    defp rows(html), do: Regex.scan(~r|name="keys\[\]" value="([^"]+)"|, html, capture: :all_but_first) |> List.flatten()
+
+    test "finds keys in every folder, and clearing brings the folders back" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      search(lv, "DOG")
+      assert_patch(lv, "/buckets/upbucket?q=DOG")
+      html = render(lv)
+      assert rows(html) == ~w(dog.png p/dog.txt)
+      refute html =~ "📁"
+
+      html = lv |> element("a", "Clear") |> render_click()
+      assert rows(html) == ~w(Cat.png dog.png) and html =~ "📁"
+    end
+
+    test "inside a folder it searches that folder and says so" do
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket?prefix=p%2F")
+      assert html =~ "Search keys under p/"
+      search(lv, "dog")
+      assert rows(render(lv)) == ["p/dog.txt"]
+
+      search(lv, "<zebra>")
+      assert render(lv) =~ "No keys here contain “&lt;zebra&gt;”."
+    end
+
+    test "results page, and a replayed or unchanged term does not lose the page" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?q=cat")
+      html = next(lv)
+      page2 = assert_patch(lv)
+      assert page2 =~ "q=cat" and page2 =~ "after="
+      assert html =~ "Page 2" and "p/sub/cat249" in rows(html)
+
+      assert search(lv, "cat") =~ "Page 2"
+
+      # A new term starts again at page 1.
+      search(lv, "cat24")
+      html = render(lv)
+      assert length(rows(html)) == 10
+      refute html =~ "Previous"
+
+      {:ok, _, html} = live(build_conn(), page2)
+      assert "p/sub/cat249" in rows(html) and html =~ "First page"
+      assert html =~ ~s(value="cat")
+    end
+
+    test "bulk delete on results removes the matches shown and keeps the search" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?q=cat")
+      next(lv)
+      lv |> element("#select-all") |> render_change(%{"all" => "on"})
+      lv |> element("button", "Delete selected") |> render_click()
+
+      # 151 matches, 51 of them on page 2: gone, and we step back a page.
+      html = render(lv)
+      assert html =~ "deleted 51 objects"
+      assert length(rows(html)) == 100 and html =~ ~s(value="cat")
+      {left, _, _} = Index.search("upbucket", "dog")
+      assert length(left) == 2
+    end
+
+    test "searching keeps an upload destination typed by hand; changing folder resets it" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket")
+      lv |> element("input[name=upload_prefix]") |> render_change(%{"upload_prefix" => "mine/"})
+      search(lv, "dog")
+      assert has_element?(lv, ~s(input[name=upload_prefix][value="mine/"]))
+      render_patch(lv, "/buckets/upbucket?prefix=p%2F")
+      assert has_element?(lv, ~s(input[name=upload_prefix][value="p/"]))
+    end
+  end
+
   describe "BucketLive row labels" do
     test "a folder with a non-ASCII name does not eat the start of its keys" do
       :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)
