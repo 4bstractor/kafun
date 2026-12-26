@@ -428,7 +428,7 @@ defmodule Kafun.Router do
 
   defp do_put(conn, bucket, key) do
     started = System.monotonic_time(:microsecond)
-    existing = Index.get(bucket, key)
+    existing = existing_for_put(conn, bucket, key)
 
     case eval_put_preconditions(conn, existing) do
       {:precondition, header} ->
@@ -437,6 +437,14 @@ defmodule Kafun.Router do
       :ok ->
         do_put_body(conn, bucket, key, started)
     end
+  end
+
+  # Only a conditional PUT cares what is there, and it has to know about a PUT
+  # still waiting to commit: `If-None-Match: *` must not let two through.
+  defp existing_for_put(conn, bucket, key) do
+    if first_header(conn, "if-match") || first_header(conn, "if-none-match"),
+      do: Index.get_after_writes(bucket, key),
+      else: :not_found
   end
 
   defp do_put_body(conn, bucket, key, started) do

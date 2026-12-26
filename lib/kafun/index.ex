@@ -1,23 +1,61 @@
 defmodule Kafun.Index do
   @moduledoc """
-  Metadata index backed by SQLite (WAL). Owns one connection through a
-  GenServer, with prepared statements for the hot paths. Listing is an
-  indexed range query on `(bucket, key)` — never a filesystem walk.
+  Metadata index backed by SQLite (WAL), with prepared statements for the hot
+  paths. Listing is an indexed range query on `(bucket, key)` — never a
+  filesystem walk.
+
+  Two processes, each with its own connection and both running this module:
+
+    * the writer (registered as `Kafun.Index`) makes every change, in order;
+    * the reader (`Kafun.Index.Reader`, opened read-only) answers everything
+      else, so a write stuck on a slow disk doesn't hold up reads.
+
+  A write returns once it is committed, and the reader sees every committed
+  write, so a caller always reads back what it wrote. What the reader does NOT
+  see is a write still queued by someone else. Before deleting or overwriting
+  something because a row is missing, ask `get_after_writes/2` or
+  `get_upload_after_writes/1`: they wait in the writer's queue.
   """
 
   use GenServer
   alias Exqlite.Sqlite3
 
   @name __MODULE__
+  @reader __MODULE__.Reader
+
+  # Long on purpose. When the disk is swamped, ZFS has held a write for three
+  # minutes; failing the request then loses an upload that waiting would save.
+  @timeout :timer.minutes(5)
+
+  # `last_used_at` is written at most this often per key. Every authenticated
+  # request touches it, so otherwise every GET is also a write.
+  @touch_every_seconds 60
 
   defmodule State do
     @moduledoc false
-    defstruct [:conn, :stmts]
+    defstruct [:conn, :stmts, touched: %{}]
   end
 
   ## Public API
 
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: @name)
+  def child_spec(opts),
+    do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, type: :supervisor}
+
+  # The reader starts second: the writer creates and migrates the database.
+  def start_link(opts) do
+    children = [
+      %{id: :writer, start: {GenServer, :start_link, [__MODULE__, opts, [name: @name]]}},
+      %{
+        id: :reader,
+        start: {GenServer, :start_link, [__MODULE__, {:reader, opts}, [name: @reader]]}
+      }
+    ]
+
+    Supervisor.start_link(children, strategy: :rest_for_one)
+  end
+
+  defp read(request), do: GenServer.call(@reader, request, @timeout)
+  defp write(request), do: GenServer.call(@name, request, @timeout)
 
   @doc """
   Write an object's index row. `meta` is `x-amz-meta-*` user metadata;
@@ -30,7 +68,7 @@ defmodule Kafun.Index do
   @spec put(String.t(), String.t(), non_neg_integer(), String.t(), String.t() | nil, integer(),
             %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) :: :ok
   def put(bucket, key, size, etag, content_type, mtime, meta \\ %{}, headers \\ %{}) do
-    GenServer.call(@name, {:put, bucket, key, size, etag, content_type, mtime, meta, headers})
+    write({:put, bucket, key, size, etag, content_type, mtime, meta, headers})
   end
 
   @spec get(String.t(), String.t()) ::
@@ -44,16 +82,22 @@ defmodule Kafun.Index do
              headers: Kafun.ObjectHeaders.t()
            }}
           | :not_found
-  def get(bucket, key), do: GenServer.call(@name, {:get, bucket, key})
+  def get(bucket, key), do: read({:get, bucket, key})
+
+  @doc """
+  `get/2`, but answered after every write already queued. For callers about to
+  delete or overwrite something on the strength of the answer.
+  """
+  def get_after_writes(bucket, key), do: write({:get, bucket, key})
 
   @spec delete(String.t(), String.t()) :: :ok
-  def delete(bucket, key), do: GenServer.call(@name, {:delete, bucket, key})
+  def delete(bucket, key), do: write({:delete, bucket, key})
 
   @spec ensure_bucket(String.t()) :: :ok
-  def ensure_bucket(name), do: GenServer.call(@name, {:ensure_bucket, name})
+  def ensure_bucket(name), do: write({:ensure_bucket, name})
 
   @spec list_buckets() :: [%{name: String.t(), created_at: integer()}]
-  def list_buckets, do: GenServer.call(@name, :list_buckets)
+  def list_buckets, do: read(:list_buckets)
 
   @doc """
   Per-bucket aggregates — object count and total bytes — for the admin UI's
@@ -69,10 +113,10 @@ defmodule Kafun.Index do
             public_read: boolean()
           }
         ]
-  def bucket_stats, do: GenServer.call(@name, :bucket_stats)
+  def bucket_stats, do: read(:bucket_stats)
 
   @spec bucket_exists?(String.t()) :: boolean()
-  def bucket_exists?(name), do: GenServer.call(@name, {:bucket_exists?, name})
+  def bucket_exists?(name), do: read({:bucket_exists?, name})
 
   @doc """
   Drop a bucket from the index. Errors if it doesn't exist or still holds
@@ -80,7 +124,7 @@ defmodule Kafun.Index do
   shard tree is the caller's job.
   """
   @spec delete_bucket(String.t()) :: :ok | {:error, :not_found | :not_empty}
-  def delete_bucket(name), do: GenServer.call(@name, {:delete_bucket, name})
+  def delete_bucket(name), do: write({:delete_bucket, name})
 
   @doc """
   ListObjectsV2 with prefix + delimiter + pagination.
@@ -100,7 +144,7 @@ defmodule Kafun.Index do
            [String.t()],
            boolean(),
            String.t() | nil}
-  def list(bucket, opts \\ []), do: GenServer.call(@name, {:list, bucket, opts})
+  def list(bucket, opts \\ []), do: read({:list, bucket, opts})
 
   @doc """
   Keys containing `term`, anywhere below `:prefix`. Not an S3 operation; it
@@ -118,7 +162,7 @@ defmodule Kafun.Index do
   Returns `{entries, truncated?, next_lower_bound}`.
   """
   def search(bucket, term, opts \\ []) when term != "",
-    do: GenServer.call(@name, {:search, bucket, term, opts})
+    do: read({:search, bucket, term, opts})
 
   @doc """
   Re-key rows: `[{%{key:, etag:, size:, mtime:}, new_key}]`. Everything else on
@@ -131,12 +175,12 @@ defmodule Kafun.Index do
   rows whose files are gone.
   """
   @spec rekey(String.t(), [{map(), String.t()}]) :: [boolean()]
-  def rekey(bucket, moves), do: GenServer.call(@name, {:rekey, bucket, moves}, 30_000)
+  def rekey(bucket, moves), do: write({:rekey, bucket, moves})
 
   @doc "Delete the rows that are still as described. As `rekey/2` otherwise."
   @spec delete_unchanged(String.t(), [map()]) :: [boolean()]
   def delete_unchanged(bucket, files),
-    do: GenServer.call(@name, {:delete_unchanged, bucket, files}, 30_000)
+    do: write({:delete_unchanged, bucket, files})
 
   @doc """
   One folder's contents in an order the key index can't give: by `:size`,
@@ -154,12 +198,12 @@ defmodule Kafun.Index do
   """
   def list_sorted(bucket, by, dir, opts \\ [])
       when by in [:name, :size, :mtime] and dir in [:asc, :desc],
-      do: GenServer.call(@name, {:list_sorted, bucket, by, dir, opts})
+      do: read({:list_sorted, bucket, by, dir, opts})
 
   @spec init_upload(String.t(), String.t(), String.t(), String.t() | nil,
                     %{optional(String.t()) => String.t()}, Kafun.ObjectHeaders.t()) :: :ok
   def init_upload(upload_id, bucket, key, content_type, meta \\ %{}, headers \\ %{}) do
-    GenServer.call(@name, {:init_upload, upload_id, bucket, key, content_type, meta, headers})
+    write({:init_upload, upload_id, bucket, key, content_type, meta, headers})
   end
 
   @spec get_upload(String.t()) ::
@@ -172,16 +216,19 @@ defmodule Kafun.Index do
              headers: Kafun.ObjectHeaders.t()
            }}
           | :not_found
-  def get_upload(upload_id), do: GenServer.call(@name, {:get_upload, upload_id})
+  def get_upload(upload_id), do: read({:get_upload, upload_id})
+
+  @doc "`get_upload/1`, answered after every write already queued."
+  def get_upload_after_writes(upload_id), do: write({:get_upload, upload_id})
 
   @spec record_part(String.t(), pos_integer(), non_neg_integer(), String.t(), integer()) :: :ok
   def record_part(upload_id, part_number, size, etag, mtime) do
-    GenServer.call(@name, {:record_part, upload_id, part_number, size, etag, mtime})
+    write({:record_part, upload_id, part_number, size, etag, mtime})
   end
 
   @spec list_parts(String.t()) ::
           [%{part_number: pos_integer(), size: non_neg_integer(), etag: String.t(), mtime: integer()}]
-  def list_parts(upload_id), do: GenServer.call(@name, {:list_parts, upload_id})
+  def list_parts(upload_id), do: read({:list_parts, upload_id})
 
   @doc """
   Paginated `parts` listing. `part_number_marker` is exclusive (S3 semantics).
@@ -191,7 +238,7 @@ defmodule Kafun.Index do
           {[%{part_number: pos_integer(), size: non_neg_integer(), etag: String.t(), mtime: integer()}],
            boolean(), pos_integer() | nil}
   def list_parts_paged(upload_id, opts \\ []) do
-    GenServer.call(@name, {:list_parts_paged, upload_id, opts})
+    read({:list_parts_paged, upload_id, opts})
   end
 
   @doc """
@@ -204,14 +251,14 @@ defmodule Kafun.Index do
   @spec list_uploads(String.t(), keyword()) ::
           {[%{key: String.t(), upload_id: String.t(), initiated_at: integer()}],
            boolean(), String.t() | nil, String.t() | nil}
-  def list_uploads(bucket, opts \\ []), do: GenServer.call(@name, {:list_uploads, bucket, opts})
+  def list_uploads(bucket, opts \\ []), do: read({:list_uploads, bucket, opts})
 
   @spec clear_upload(String.t()) :: :ok
-  def clear_upload(upload_id), do: GenServer.call(@name, {:clear_upload, upload_id})
+  def clear_upload(upload_id), do: write({:clear_upload, upload_id})
 
   @spec list_abandoned_uploads(integer()) :: [String.t()]
   def list_abandoned_uploads(before_unix_seconds) do
-    GenServer.call(@name, {:list_abandoned_uploads, before_unix_seconds})
+    read({:list_abandoned_uploads, before_unix_seconds})
   end
 
   @doc """
@@ -222,7 +269,7 @@ defmodule Kafun.Index do
   @spec list_all_uploads() ::
           [%{bucket: String.t(), key: String.t(), upload_id: String.t(),
              initiated_at: integer(), parts: non_neg_integer()}]
-  def list_all_uploads, do: GenServer.call(@name, :list_all_uploads)
+  def list_all_uploads, do: read(:list_all_uploads)
 
   @doc """
   Snapshot the SQLite database to `target_path` via `VACUUM INTO`. Produces
@@ -232,7 +279,7 @@ defmodule Kafun.Index do
   slow and we don't want to block the GenServer for arbitrarily long.
   """
   @spec backup_to(Path.t()) :: :ok | {:error, term()}
-  def backup_to(target_path), do: GenServer.call(@name, {:backup_to, target_path}, 30_000)
+  def backup_to(target_path), do: write({:backup_to, target_path})
 
   ## Access keys + grants — ACL surface.
 
@@ -252,33 +299,33 @@ defmodule Kafun.Index do
   @doc "Insert a new access key. Idempotent — re-creating an existing id replaces nothing (no-op)."
   @spec create_access_key(String.t(), String.t(), String.t()) :: :ok
   def create_access_key(id, secret, description \\ "") do
-    GenServer.call(@name, {:create_access_key, id, Kafun.Vault.encrypt(secret), description})
+    write({:create_access_key, id, Kafun.Vault.encrypt(secret), description})
   end
 
   @spec get_access_key(String.t()) :: {:ok, access_key_record()} | :not_found
-  def get_access_key(id), do: GenServer.call(@name, {:get_access_key, id})
+  def get_access_key(id), do: read({:get_access_key, id})
 
   @doc "Lists every key, both active and revoked. Caller filters."
   @spec list_access_keys() :: [access_key_record()]
-  def list_access_keys, do: GenServer.call(@name, :list_access_keys)
+  def list_access_keys, do: read(:list_access_keys)
 
   @spec revoke_access_key(String.t()) :: :ok | :not_found
-  def revoke_access_key(id), do: GenServer.call(@name, {:revoke_access_key, id})
+  def revoke_access_key(id), do: write({:revoke_access_key, id})
 
   @spec set_access_key_secret(String.t(), String.t()) :: :ok | :not_found
   def set_access_key_secret(id, secret) do
-    GenServer.call(@name, {:set_access_key_secret, id, Kafun.Vault.encrypt(secret)})
+    write({:set_access_key_secret, id, Kafun.Vault.encrypt(secret)})
   end
 
   @doc "Allow (or disallow) this key to authenticate to the admin UI. See `Kafun.Admin.Auth`."
   @spec set_access_key_admin_ui(String.t(), boolean()) :: :ok | :not_found
   def set_access_key_admin_ui(id, allowed?) do
-    GenServer.call(@name, {:set_access_key_admin_ui, id, allowed?})
+    write({:set_access_key_admin_ui, id, allowed?})
   end
 
   @doc "True when at least one active, non-empty-secret key has admin_ui — i.e. key auth is in play."
   @spec admin_ui_keys?() :: boolean()
-  def admin_ui_keys?, do: GenServer.call(@name, :admin_ui_keys?)
+  def admin_ui_keys?, do: read(:admin_ui_keys?)
 
   ## Admin UI users.
   ##
@@ -301,21 +348,21 @@ defmodule Kafun.Index do
   """
   @spec put_admin_user(String.t(), String.t()) :: :ok
   def put_admin_user(username, password_hash) do
-    GenServer.call(@name, {:put_admin_user, username, password_hash})
+    write({:put_admin_user, username, password_hash})
   end
 
   @spec get_admin_user(String.t()) :: {:ok, admin_user_record()} | :not_found
-  def get_admin_user(username), do: GenServer.call(@name, {:get_admin_user, username})
+  def get_admin_user(username), do: read({:get_admin_user, username})
 
   @spec list_admin_users() :: [admin_user_record()]
-  def list_admin_users, do: GenServer.call(@name, :list_admin_users)
+  def list_admin_users, do: read(:list_admin_users)
 
   @spec delete_admin_user(String.t()) :: :ok | :not_found | :last_user
-  def delete_admin_user(username), do: GenServer.call(@name, {:delete_admin_user, username})
+  def delete_admin_user(username), do: write({:delete_admin_user, username})
 
   @doc "How many admin users exist. Zero means password login is not configured yet."
   @spec count_admin_users() :: non_neg_integer()
-  def count_admin_users, do: GenServer.call(@name, :count_admin_users)
+  def count_admin_users, do: read(:count_admin_users)
 
   @doc "Best-effort touch of last_login_at. Cast — never blocks the login path."
   @spec touch_admin_user_login(String.t()) :: :ok
@@ -329,7 +376,7 @@ defmodule Kafun.Index do
   of rows rewritten. Called on boot by `Kafun.Application`.
   """
   @spec encrypt_plaintext_secrets() :: non_neg_integer()
-  def encrypt_plaintext_secrets, do: GenServer.call(@name, :encrypt_plaintext_secrets)
+  def encrypt_plaintext_secrets, do: write(:encrypt_plaintext_secrets)
 
   @doc """
   Rotation: decrypt every encrypted secret with `old_master`, re-encrypt
@@ -338,14 +385,17 @@ defmodule Kafun.Index do
   if any row fails to decrypt, nothing is written.
   """
   @spec rekey_secrets(String.t()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def rekey_secrets(old_master), do: GenServer.call(@name, {:rekey_secrets, old_master}, 30_000)
+  def rekey_secrets(old_master), do: write({:rekey_secrets, old_master})
 
   @spec set_access_key_description(String.t(), String.t()) :: :ok | :not_found
   def set_access_key_description(id, description) do
-    GenServer.call(@name, {:set_access_key_description, id, description})
+    write({:set_access_key_description, id, description})
   end
 
-  @doc "Best-effort touch of last_used_at. Cast — no reply, never blocks the request path."
+  @doc """
+  Best-effort touch of last_used_at, to within a minute. Cast — no reply, never
+  blocks the request path.
+  """
   @spec touch_access_key_last_used(String.t()) :: :ok
   def touch_access_key_last_used(id) do
     GenServer.cast(@name, {:touch_access_key_last_used, id, System.system_time(:second)})
@@ -354,22 +404,22 @@ defmodule Kafun.Index do
   @doc "Upsert a per-bucket grant. `bucket` may be the sentinel `\"*\"` for global."
   @spec upsert_grant(String.t(), String.t(), permission()) :: :ok
   def upsert_grant(access_key_id, bucket, permission) when permission in [:read, :write, :admin] do
-    GenServer.call(@name, {:upsert_grant, access_key_id, bucket, permission})
+    write({:upsert_grant, access_key_id, bucket, permission})
   end
 
   @spec delete_grant(String.t(), String.t()) :: :ok
   def delete_grant(access_key_id, bucket) do
-    GenServer.call(@name, {:delete_grant, access_key_id, bucket})
+    write({:delete_grant, access_key_id, bucket})
   end
 
   @spec list_bucket_grants(String.t()) ::
           [%{access_key_id: String.t(), permission: permission(), granted_at: integer()}]
-  def list_bucket_grants(bucket), do: GenServer.call(@name, {:list_bucket_grants, bucket})
+  def list_bucket_grants(bucket), do: read({:list_bucket_grants, bucket})
 
   @spec list_grants_for_key(String.t()) ::
           [%{bucket: String.t(), permission: permission(), granted_at: integer()}]
   def list_grants_for_key(access_key_id) do
-    GenServer.call(@name, {:list_grants_for_key, access_key_id})
+    read({:list_grants_for_key, access_key_id})
   end
 
   @doc """
@@ -381,16 +431,16 @@ defmodule Kafun.Index do
   """
   @spec effective_grant(String.t(), String.t()) :: permission() | :none
   def effective_grant(access_key_id, bucket) do
-    GenServer.call(@name, {:effective_grant, access_key_id, bucket})
+    read({:effective_grant, access_key_id, bucket})
   end
 
   @spec set_bucket_public_read(String.t(), boolean()) :: :ok
   def set_bucket_public_read(bucket, public?) do
-    GenServer.call(@name, {:set_bucket_public_read, bucket, public?})
+    write({:set_bucket_public_read, bucket, public?})
   end
 
   @spec bucket_public_read?(String.t()) :: boolean()
-  def bucket_public_read?(bucket), do: GenServer.call(@name, {:bucket_public_read?, bucket})
+  def bucket_public_read?(bucket), do: read({:bucket_public_read?, bucket})
 
   @doc """
   The `Cache-Control` served for objects in `bucket` that were stored with
@@ -400,13 +450,13 @@ defmodule Kafun.Index do
   """
   @spec bucket_default_cache_control(String.t()) :: String.t()
   def bucket_default_cache_control(bucket),
-    do: GenServer.call(@name, {:bucket_default_cache_control, bucket})
+    do: read({:bucket_default_cache_control, bucket})
 
   @doc "Set it; `\"\"` clears it. Refuses a value that isn't valid `Cache-Control` syntax."
   @spec set_bucket_default_cache_control(String.t(), String.t()) :: :ok | {:error, :invalid}
   def set_bucket_default_cache_control(bucket, value) do
     if value == "" or Kafun.ObjectHeaders.valid_cache_control?(value) do
-      GenServer.call(@name, {:set_bucket_default_cache_control, bucket, value})
+      write({:set_bucket_default_cache_control, bucket, value})
     else
       {:error, :invalid}
     end
@@ -415,6 +465,16 @@ defmodule Kafun.Index do
   ## Server
 
   @impl true
+  def init({:reader, opts}) do
+    Process.flag(:trap_exit, true)
+    {:ok, conn} = Sqlite3.open(Keyword.fetch!(opts, :db_path), mode: :readonly)
+
+    for pragma <- ["temp_store = MEMORY", "mmap_size = 268435456", "busy_timeout = 5000"],
+        do: :ok = Sqlite3.execute(conn, "PRAGMA #{pragma}")
+
+    {:ok, %State{conn: conn, stmts: prepare_all(conn)}}
+  end
+
   def init(opts) do
     Process.flag(:trap_exit, true)
     db_path = Keyword.fetch!(opts, :db_path)
@@ -1338,8 +1398,12 @@ defmodule Kafun.Index do
 
   @impl true
   def handle_cast({:touch_access_key_last_used, id, ts}, state) do
-    run(state, :touch_access_key_last_used, [ts, id])
-    {:noreply, state}
+    if abs(ts - Map.get(state.touched, id, 0)) >= @touch_every_seconds do
+      run(state, :touch_access_key_last_used, [ts, id])
+      {:noreply, put_in(state.touched[id], ts)}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_cast({:touch_admin_user_login, username, ts}, state) do

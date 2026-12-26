@@ -603,7 +603,7 @@ defmodule Kafun.Admin.BucketLive do
       not Storage.valid_key?(key) ->
         {:invalid, key}
 
-      match?({:ok, _}, Index.get(bucket, key)) ->
+      match?({:ok, _}, Index.get_after_writes(bucket, key)) ->
         {:conflict, key}
 
       true ->

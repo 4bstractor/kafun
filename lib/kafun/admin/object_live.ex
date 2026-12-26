@@ -156,7 +156,7 @@ defmodule Kafun.Admin.ObjectLive do
       not Storage.valid_key?(new_key) ->
         {:noreply, assign(socket, notice: {:error, "invalid destination key"})}
 
-      match?({:ok, _}, Index.get(bucket, new_key)) ->
+      match?({:ok, _}, Index.get_after_writes(bucket, new_key)) ->
         {:noreply, assign(socket, notice: {:error, "destination key already exists"})}
 
       true ->

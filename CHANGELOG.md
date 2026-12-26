@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A slow disk no longer fails uploads.** When the disk couldn't keep up,
+  for instance while something else wrote tens of gigabytes to the same
+  pool, every request failed with a 500 after five seconds, and uploads
+  whose client gave up retrying were lost. Now uploads wait, for up to five
+  minutes, and are confirmed only once they are saved. Reads of the index
+  are no longer held up by writes at all. Clients need a read timeout long
+  enough to wait with them.
+
+### Changed
+
+- An access key's "last used" time is now accurate to a minute. It was
+  written on every request, so even downloads added to the disk's load.
+
 ## [0.13.0] — 2026-12-25
 
 ### Added
