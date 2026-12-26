@@ -2362,8 +2362,8 @@ defmodule KafunTest do
       :ok = Index.create_access_key("AKID7", "s", "")
       :ok = Index.touch_access_key_last_used("AKID7")
 
-      # The cast may race; force a synchronous round-trip to flush the mailbox.
-      _ = Index.list_access_keys()
+      # The cast may race; a round-trip to the writer flushes its mailbox.
+      _ = :sys.get_state(Index)
 
       {:ok, key} = Index.get_access_key("AKID7")
       assert is_integer(key.last_used_at)

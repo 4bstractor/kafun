@@ -30,7 +30,7 @@ You probably don't want kafun if:
 - You need IAM, SSE, versioning, object lock, lifecycle rules, or
   any other big-S3 feature. (Use [SeaweedFS] or actual S3. MinIO's
   community edition was archived in early 2026.)
-- You're storing billions of objects. SQLite + a single GenServer
+- You're storing billions of objects. SQLite + a single writer
   serializes the metadata path; it's fine for tens of millions, not
   designed for billions.
 

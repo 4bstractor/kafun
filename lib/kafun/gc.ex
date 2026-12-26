@@ -184,7 +184,7 @@ defmodule Kafun.GC do
             _ -> n
           end
 
-        Index.get(bucket, name) == :not_found ->
+        Index.get_after_writes(bucket, name) == :not_found ->
           case File.rm(path) do
             :ok -> n + 1
             _ -> n
@@ -204,7 +204,7 @@ defmodule Kafun.GC do
         Enum.reduce(ids, 0, fn id, n ->
           path = Path.join(dir, id)
 
-          if File.dir?(path) and Index.get_upload(id) == :not_found do
+          if File.dir?(path) and Index.get_upload_after_writes(id) == :not_found do
             _ = File.rm_rf(path)
             n + 1
           else
