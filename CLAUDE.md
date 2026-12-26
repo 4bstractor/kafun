@@ -231,7 +231,7 @@ Done: ListAllMyBuckets, CreateBucket, HeadBucket, DeleteBucket, ListObjectsV2 (d
 
 ## Roadmap
 
-Status as of v0.13.0 (2026-12-25): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
+Status as of v0.13.1 (2026-12-26): the original roadmap is done and live on yomi. `CHANGELOG.md` has the detail; in outline:
 - v0.2.1–v0.4.2: public release Phase 1, Vault encryption at rest, batched admin uploads.
 - v0.5.0–v0.6.1: presigned URLs, admin login accounts, and the end of the unverified (empty-secret) mode.
 - v0.6.2–v0.6.3: keys that need escaping work from real S3 clients, for both signatures and listings.
@@ -242,6 +242,7 @@ Status as of v0.13.0 (2026-12-25): the original roadmap is done and live on yomi
 - v0.11.0: sortable columns in the bucket browser.
 - v0.12.0: rename, move and delete whole folders.
 - v0.13.0: image grid and full-screen viewer.
+- v0.13.1: uploads wait out a slow disk instead of failing, and reads no longer queue behind writes.
 
 Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
