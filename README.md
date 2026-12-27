@@ -180,7 +180,8 @@ Losing the master key means re-generating secrets, not losing data.
 | `KAFUN_MASTER_KEY`                      | *(empty = plaintext)*    | Encrypts access-key secrets at rest (AES-256-GCM). See Auth. |
 | `KAFUN_AUTH_DISABLED`                   | `false`                  | Recovery escape hatch. |
 | `KAFUN_LOG_LEVEL`                       | `info`                   | |
-| `KAFUN_GC_INTERVAL_SEC`                 | `3600`                   | `0` disables periodic sweeps. |
+| `KAFUN_GC_INTERVAL_SEC`                 | `3600`                   | How often abandoned uploads are cleaned up. `0` disables all scheduled GC. |
+| `KAFUN_GC_SWEEP_AT`                     | `04:00`                  | Daily full sweep for orphan blobs and empty folders: `HH:MM` UTC, or `off`. |
 | `KAFUN_GC_ABANDON_AFTER_SEC`            | `86400`                  | Multipart uploads older than this get aborted. |
 | `KAFUN_GC_BLOB_GRACE_SEC`               | `3600`                   | Orphan blobs / `.tmp.*` older than this get reaped. |
 | `KAFUN_ADMIN_MAX_UPLOAD_MB`             | `256`                    | Per-file cap on admin UI upload. |

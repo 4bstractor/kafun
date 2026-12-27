@@ -990,4 +990,29 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+
+  describe "StatusLive GC section" do
+    test "renders before anything ran, and after a sweep that ran first" do
+      root = Application.fetch_env!(:kafun, :root)
+      start_supervised!({Kafun.GC, root: root, interval_ms: 3_600_000, sweep_at: {4, 0}, abandon_after_seconds: 60, blob_grace_seconds: 0})
+      {:ok, _lv, html} = live(build_conn(), "/status")
+      assert html =~ "daily, next in"
+      refute html =~ "Files checked"
+
+      send(Kafun.GC, :sweep)
+      wait_for_sweep()
+      {:ok, lv, html} = live(build_conn(), "/status")
+      assert html =~ "Files checked"
+      refute html =~ "Abandoned uploads"
+
+      lv |> element("button", "Run GC now") |> render_click()
+      wait_for_sweep()
+      {:ok, _lv, html} = live(build_conn(), "/status")
+      assert html =~ "Abandoned uploads"
+    end
+
+    defp wait_for_sweep do
+      if Kafun.GC.status().sweeping?, do: (Process.sleep(5); wait_for_sweep()), else: :ok
+    end
+  end
 end

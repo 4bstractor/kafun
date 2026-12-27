@@ -32,8 +32,8 @@ defmodule Kafun.FolderJob do
       the inode, and puts back what it finds if it isn't ours
       (`Storage.unlink_if/2`).
     * **GC.** Between steps 1 and 2 the new path has no row, which is what GC
-      deletes. Both take the `Kafun.GC` lock. (Today GC only looks at blobs
-      whose key has no `/`, so it would miss these; don't rely on that.)
+      deletes. Both take the `Kafun.GC` lock. Removing empty folders takes it
+      too, or the folder we just made could go before we link into it.
   """
 
   use GenServer

@@ -12,10 +12,11 @@ Kafun is an S3-compatible blob service for the homelab. **Elixir / OTP 27 / Band
 | --- | --- |
 | `lib/kafun/application.ex`   | Supervision tree: `Phoenix.PubSub` → `Index` → `GC` → S3 `Bandit` → admin `Endpoint`. Reads runtime config; gated on `:start_children?` so tests can suppress it. |
 | `lib/kafun/router.ex`        | Plug.Router for the S3 wire. Dispatches POST/PUT/GET/DELETE on object paths into multipart vs object-level handlers based on query params. |
-| `lib/kafun/storage.ex`       | Filesystem blob ops. Path scheme `<root>/<bucket>/<aa>/<bb>/<key>` (sha1-sharded); atomic temp+rename writes; Range parsing; multipart concat; blob-tree walking for GC. |
+| `lib/kafun/storage.ex`       | Filesystem blob ops. Path scheme `<root>/<bucket>/<aa>/<bb>/<key>` (sha1-sharded); atomic temp+rename writes; Range parsing; multipart concat. |
 | `lib/kafun/index.ex`         | SQLite behind two GenServers, a writer and a read-only reader, with prepared statements. Tables: `objects`, `buckets`, `uploads`, `parts`. Listing scanner with prefix + delimiter + paginated continuation lives here. |
 | `lib/kafun/multipart.ex`     | Initiate / upload-part / complete / abort orchestration. Computes the `md5-of-md5s-N` ETag. |
-| `lib/kafun/gc.ex`            | Tick-based janitor — three passes (abandoned uploads, orphan part dirs, orphan blobs / leftover tmps). Caches its last-run summary for the admin Status page. Emits `[:kafun, :gc, :run]`. |
+| `lib/kafun/gc.ex`            | Janitor and its lock. Hourly: abandoned uploads and orphan part dirs. Daily: starts the sweep. Caches its last-run summary for the admin Status page. Emits `[:kafun, :gc, :run]` and `[:kafun, :gc, :sweep]`. |
+| `lib/kafun/gc/sweep.ex`      | The daily walk of the whole blob tree: files with no index row, leftover tmps, empty folders. Read its moduledoc before changing what it may delete. |
 | `lib/kafun/folder_job.ex`    | Whole-folder move and delete for the admin UI: plan, then run it in the background, one job at a time. Its moduledoc explains the ordering that makes it safe to crash at any point; read it before touching anything that renames or unlinks blobs. |
 | `lib/kafun/auth.ex`          | The central inbound-auth gate. `authorize/2` (per-bucket, action-tier) and `authorize_service/2` (ListAllMyBuckets, CreateBucket). Real SigV4 verification + grant lookup + anonymous public-read fallthrough. (Legacy `access_key/1`/`allowed?/1`/`disabled?/0` removed on the pre_publish_polish branch.) |
 | `lib/kafun/vault.ex`         | Encryption at rest for `access_keys.secret`. AES-256-GCM, data key derived from `KAFUN_MASTER_KEY`, stored as `enc:v1:<base64>`. Plaintext passthrough when disabled; boot sweeps plaintext rows via `Index.encrypt_plaintext_secrets/0`; rotation via `Vault.rekey/1` (rpc). Fails closed. |
@@ -56,7 +57,8 @@ For prod deployment see `DEPLOY.md`. The release build is `MIX_ENV=prod mix rele
 | `KAFUN_AUTH_DISABLED`         | `false`                | Operator escape hatch. `true` short-circuits `Auth.authorize/2` to `:ok`. `config/test.exs` sets this for unsigned-conn tests; flip in prod for recovery scenarios (locked out of admin, rotated cookie, etc.). |
 | `KAFUN_BOOTSTRAP_BUCKETS`     | *(empty)*              | Comma-separated bucket names. On boot, each gets `Index.ensure_bucket/1` + `mkdir_p`. Idempotent. |
 | `KAFUN_LOG_LEVEL`             | `info`                 | |
-| `KAFUN_GC_INTERVAL_SEC`       | `3600`                 | `0` disables periodic sweeps. |
+| `KAFUN_GC_INTERVAL_SEC`       | `3600`                 | How often abandoned uploads are cleaned up. `0` disables all scheduled GC, the daily sweep included. |
+| `KAFUN_GC_SWEEP_AT`           | `04:00`                | When the daily full sweep runs, `HH:MM` **UTC**, or `off`. |
 | `KAFUN_GC_ABANDON_AFTER_SEC`  | `86400`                | Multipart uploads older than this get aborted. |
 | `KAFUN_GC_BLOB_GRACE_SEC`     | `3600`                 | Orphan blobs / `.tmp.*` older than this get GC'd. |
 | `KAFUN_ADMIN_HOST` / `KAFUN_ADMIN_PORT` | `0.0.0.0` / `8334` | Phoenix admin UI bind. |
@@ -111,12 +113,16 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 
 **Conditional requests.** `eval_get_preconditions/2`, `eval_put_preconditions/2`, and `eval_copy_preconditions/2` implement RFC 7232 ordering: If-Match overrides If-Unmodified-Since; If-None-Match overrides If-Modified-Since. Etag comparison strips quotes and accepts `*` as a wildcard. PUT honours `If-Match: *` (must exist) and `If-None-Match: *` (must not exist) for atomic write-once semantics. CopyObject reads the same four headers in the `x-amz-copy-source-if-*` namespace against the source's metadata. Date parsing handles RFC 1123 only (`"Sat, 02 May 2026 06:01:23 GMT"`); other forms are treated as missing — same lenience as S3. Failures return either 304 NotModified (safe-method conditional miss) or 412 PreconditionFailed.
 
-**GC.** `Kafun.GC` is a tick-based GenServer in the supervision tree. Each tick runs three passes:
-1. **Abandoned uploads** — `uploads` rows older than `:abandon_after`, aborted via `Multipart.abort/2`.
-2. **Orphan part dirs** — `<root>/.uploads/<id>/` subdirs without a matching `uploads` row (crash-window orphans).
-3. **Orphan blobs / leftover tmps** — `Storage.list_blob_files/1` walks shard tree; deletes files older than `:blob_grace_seconds` that are either `.tmp.<rand>` leftovers or regular blobs with no `objects` row. The grace window is what keeps this from racing legitimate in-flight PUTs.
+**GC.** Two schedules. Every `KAFUN_GC_INTERVAL_SEC`, `Kafun.GC` aborts `uploads` rows older than `:abandon_after` and removes `<root>/.uploads/<id>/` dirs with no row. Once a day at `KAFUN_GC_SWEEP_AT`, it starts `Kafun.GC.Sweep` in its own linked process, which walks every bucket's shard tree, at any depth, for files with no `objects` row, `.tmp.<hex>` leftovers and empty folders. Until v0.14.0 the walk ran hourly, stat'ed every file, and never looked inside folders; uncached it took 40 minutes on yomi and found nothing (tame #3510, #3527).
 
-`KAFUN_GC_INTERVAL_SEC=0` disables periodic sweeps; `Kafun.GC.run_now/0` works regardless. Counts surface via `[:kafun, :gc, :run]` measurements.
+What keeps the sweep from deleting something live, each with a test in `test/gc_sweep_test.exs`, `test/index_stall_test.exs` or `test/folder_job_test.exs` that fails without it:
+- Nothing newer than `KAFUN_GC_BLOB_GRACE_SEC` is touched.
+- A file must sit in the shard its name hashes to, or it is counted as `unknown` and left. This also covers a name the VM decoded wrongly.
+- Over 1% of all files (and over 100) without a row means a wrong index, not crashed PUTs: it deletes no files and logs an error. `run_now(force: true)` overrides.
+- Each candidate is rechecked under the GC lock behind queued writes, then unlinked by inode (`Storage.unlink_if/2`).
+- Folders go by `rmdir` only. Writers therefore open their temp file through `Storage.open_tmp/2`, which remakes a folder that vanished between mkdir and open; **a new blob writer must use it too**.
+
+`Kafun.GC.dry_run/0` (via `kafun rpc`) reports without deleting. `run_now/0` does everything and waits, regardless of schedules.
 
 **Access keys, grants, and the gate.** `Kafun.Auth.authorize/2` is the central inbound check. Every gated route (object-level via `with_object/5`, bucket-level inline) calls it with `action: :read | :write | :admin` and the bucket name. Flow:
 
@@ -149,9 +155,9 @@ The migrator carries the set across. It drops a `Cache-Control` equal to Plug's 
 
 **Path traversal protection.** `Storage.valid_key?/1` rejects empty / >1024-byte keys, control bytes (`\0\n\r`), keys starting with `/`, and any key whose `Path.split/1` contains a `.` or `..` segment. This matters because the on-disk layout uses the raw key as the leaf filename — without validation, a key like `"../../../../tmp/pwned"` would write to `/tmp/pwned` after traversing out of `<root>/<bucket>/<aa>/<bb>/`. The validator runs in the router's `with_object/5` wrapper alongside the bucket-existence check, so every object-level handler is gated. Same validator also gates each key inside `DeleteObjects` so a batch delete can't smuggle an `../escape`.
 
-**Folder jobs.** `Kafun.FolderJob` moves a folder by hard link, then row re-key, then unlink, and never copies bytes. The rules, each with a test that fails without it: `link(2)` is what prevents overwrites; old paths are unlinked only after an fsynced commit (`Index.rekey/2` raises `synchronous` to FULL for that one transaction) and only if the inode is still the one moved (`Storage.unlink_if/2`); blobs younger than 10 s (`:folder_settle_seconds`, 0 in tests) are waited for, because a PUT renames its blob into place before committing its row; a row that no longer matches the plan is skipped. It holds the GC lock (`GC.exclusively/1`) throughout. A crash can leave a second name for a blob at a path with no row. That costs no space while the moved file exists, but **GC never cleans it up: `Storage.list_blob_files/1` doesn't descend into keys containing `/`**, so orphans under nested keys, from crashed PUTs too, are never found. Anyone fixing that must keep the lock.
+**Folder jobs.** `Kafun.FolderJob` moves a folder by hard link, then row re-key, then unlink, and never copies bytes. The rules, each with a test that fails without it: `link(2)` is what prevents overwrites; old paths are unlinked only after an fsynced commit (`Index.rekey/2` raises `synchronous` to FULL for that one transaction) and only if the inode is still the one moved (`Storage.unlink_if/2`); blobs younger than 10 s (`:folder_settle_seconds`, 0 in tests) are waited for, because a PUT renames its blob into place before committing its row; a row that no longer matches the plan is skipped. It holds the GC lock (`GC.exclusively/1`) throughout. A crash can leave a second name for a blob at a path with no row. The daily GC sweep removes it.
 
-**Telemetry.** Every handler emits one terminal `[:kafun, <op>, :stop]` event with `:duration` (μs) and `:size` where applicable. Multipart family: `[:kafun, :multipart, :initiate | :upload_part | :complete | :abort]`. GC: `[:kafun, :gc, :run]`. Metadata always carries `:bucket` and `:key` for object ops (or `:upload_id` for multipart). Nothing pre-attaches — consumers call `:telemetry.attach_many/4`. Adding a new event is one line via the router's `emit/3` helper.
+**Telemetry.** Every handler emits one terminal `[:kafun, <op>, :stop]` event with `:duration` (μs) and `:size` where applicable. Multipart family: `[:kafun, :multipart, :initiate | :upload_part | :complete | :abort]`. GC: `[:kafun, :gc, :run]` hourly, `[:kafun, :gc, :sweep]` daily. Metadata always carries `:bucket` and `:key` for object ops (or `:upload_id` for multipart). Nothing pre-attaches — consumers call `:telemetry.attach_many/4`. Adding a new event is one line via the router's `emit/3` helper.
 
 **Test isolation.** `config/test.exs` sets `start_children?: false` so `Kafun.Application.start/2` doesn't bring up the shared Index/Bandit/GC/Admin endpoint. Tests `start_supervised!` their own Index pointing at a per-test tmp DB and start GC with `interval_ms: 0` to disable the tick. Multipart tests `Application.put_env(:kafun, :root, tmp)` to redirect the storage root. The admin endpoint's `server: …` config also keys off `start_children?`, so the test env doesn't need PubSub or a free port. If you introduce another long-lived process, gate it on the same flag.
 
