@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The full cleanup sweep runs once a day instead of every hour**, at
+  `KAFUN_GC_SWEEP_AT` (UTC, default `04:00`, or `off`). It read every
+  folder every hour, which on a busy disk could take most of that hour.
+  It now does much less reading and rests as much as it works. Abandoned
+  uploads are still cleaned up every `KAFUN_GC_INTERVAL_SEC`.
+- The `[:kafun, :gc, :run]` telemetry event no longer carries
+  `orphan_blobs`. The sweep has its own event, `[:kafun, :gc, :sweep]`.
+
+### Added
+
+- **Cleanup looks inside folders.** Files left by crashed uploads were only
+  ever found if their key had no `/`.
+- **Empty folders are removed.** Deleting an object used to leave its
+  folders on disk for good.
+- Cleanup refuses to delete files when more than 1% of them (and over 100)
+  have no index entry, since that points to a wrong or damaged index. It
+  also leaves alone any file that isn't where kafun would have put it.
+- `Kafun.GC.dry_run()` shows what a sweep would delete.
+
+### Fixed
+
+- The admin Status page no longer fails to load while a sweep is running.
+
 ## [0.13.1] — 2026-12-26
 
 ### Fixed

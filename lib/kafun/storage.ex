@@ -63,10 +63,7 @@ defmodule Kafun.Storage do
 
   # Atomic temp+rename write of the streamed request body, with inline MD5.
   defp stream_to_disk(conn, final) do
-    File.mkdir_p!(Path.dirname(final))
-    tmp = final <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-
-    {:ok, fd} = :file.open(tmp, [:write, :raw, :binary, :delayed_write])
+    {tmp, fd} = open_tmp(final)
 
     try do
       {conn, size, ctx} = consume(conn, fd, 0, :crypto.hash_init(:md5))
@@ -262,8 +259,8 @@ defmodule Kafun.Storage do
 
     if File.regular?(src) do
       final = blob_path(root, dst_bucket, dst_key)
-      File.mkdir_p!(Path.dirname(final))
-      tmp = final <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+      {tmp, fd} = open_tmp(final)
+      :ok = :file.close(fd)
 
       try do
         {:ok, size} = :file.copy(src, tmp)
@@ -293,11 +290,8 @@ defmodule Kafun.Storage do
 
     if File.regular?(src) do
       dst = part_path(root, upload_id, part_number)
-      File.mkdir_p!(Path.dirname(dst))
-      tmp = dst <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-
       {:ok, in_fd} = :file.open(src, [:read, :raw, :binary, :read_ahead])
-      {:ok, out_fd} = :file.open(tmp, [:write, :raw, :binary, :delayed_write])
+      {tmp, out_fd} = open_tmp(dst)
 
       try do
         remaining =
@@ -338,11 +332,8 @@ defmodule Kafun.Storage do
           {:ok, non_neg_integer(), String.t()}
   def import_file(root, bucket, key, src_path) do
     final = blob_path(root, bucket, key)
-    File.mkdir_p!(Path.dirname(final))
-    tmp = final <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-
     {:ok, in_fd} = :file.open(src_path, [:read, :raw, :binary, :read_ahead])
-    {:ok, out_fd} = :file.open(tmp, [:write, :raw, :binary, :delayed_write])
+    {tmp, out_fd} = open_tmp(final)
 
     try do
       {size, ctx} = copy_md5(in_fd, out_fd, 0, :crypto.hash_init(:md5), :infinity)
@@ -403,10 +394,7 @@ defmodule Kafun.Storage do
           | {:error, {:missing_part, pos_integer()} | {:read_error, term()}}
   def concat_parts(root, upload_id, bucket, key, parts) do
     final = blob_path(root, bucket, key)
-    File.mkdir_p!(Path.dirname(final))
-    tmp = final <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-
-    {:ok, out} = :file.open(tmp, [:write, :raw, :binary, :delayed_write])
+    {tmp, out} = open_tmp(final)
 
     try do
       total =
@@ -471,78 +459,19 @@ defmodule Kafun.Storage do
     :ok
   end
 
-  ## Blob-tree walking — used by GC.
+  # A fresh temp file next to `final`, opened for writing. GC may remove an empty
+  # folder between the mkdir and the open; once the temp file is in it, it can't.
+  # It only takes folders untouched for the grace window, so one we just remade
+  # is safe, and we can lose at most once per level of the path.
+  defp open_tmp(final, tries \\ 100) do
+    tmp = final <> ".tmp." <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
-  @doc """
-  Walks `<root>/<bucket>/<aa>/<bb>/` and returns one tuple per regular file.
-  Skips dot-prefixed top-level dirs (e.g. `.uploads`) and any non-directory
-  entries at root (the SQLite DB lives there).
-
-  Returns `[{bucket, filename, mtime_unix, full_path}]`. `filename` is the raw
-  on-disk name — it may be a `.tmp.<rand>` leftover from a crashed PUT or the
-  actual key.
-  """
-  @spec list_blob_files(Path.t()) :: [
-          {String.t(), String.t(), integer(), Path.t()}
-        ]
-  def list_blob_files(root) do
-    case File.ls(root) do
-      {:ok, names} ->
-        Enum.flat_map(names, fn name ->
-          path = Path.join(root, name)
-
-          if String.starts_with?(name, ".") or not File.dir?(path) do
-            []
-          else
-            list_in_bucket(name, path)
-          end
-        end)
-
-      _ ->
-        []
-    end
-  end
-
-  defp list_in_bucket(bucket, dir) do
-    case File.ls(dir) do
-      {:ok, aas} -> Enum.flat_map(aas, &list_in_aa(bucket, dir, &1))
-      _ -> []
-    end
-  end
-
-  defp list_in_aa(bucket, bucket_dir, aa) do
-    aa_dir = Path.join(bucket_dir, aa)
-
-    if File.dir?(aa_dir) do
-      case File.ls(aa_dir) do
-        {:ok, bbs} -> Enum.flat_map(bbs, &list_in_bb(bucket, aa_dir, &1))
-        _ -> []
-      end
+    with :ok <- File.mkdir_p(Path.dirname(final)),
+         {:ok, fd} <- :file.open(tmp, [:write, :raw, :binary, :delayed_write]) do
+      {tmp, fd}
     else
-      []
-    end
-  end
-
-  defp list_in_bb(bucket, aa_dir, bb) do
-    bb_dir = Path.join(aa_dir, bb)
-
-    if File.dir?(bb_dir) do
-      case File.ls(bb_dir) do
-        {:ok, files} ->
-          Enum.flat_map(files, fn f ->
-            path = Path.join(bb_dir, f)
-
-            case File.stat(path, time: :posix) do
-              {:ok, %File.Stat{type: :regular, mtime: mt}} -> [{bucket, f, mt, path}]
-              _ -> []
-            end
-          end)
-
-        _ ->
-          []
-      end
-    else
-      []
+      {:error, :enoent} when tries > 0 -> open_tmp(final, tries - 1)
+      {:error, reason} -> raise File.Error, reason: reason, action: "open for writing", path: tmp
     end
   end
 

@@ -25,6 +25,7 @@ defmodule Kafun.Application do
           {Kafun.GC,
            root: root,
            interval_ms: gc_interval_ms,
+           sweep_at: Kafun.GC.parse_sweep_at(Application.fetch_env!(:kafun, :gc_sweep_at)),
            abandon_after_seconds: gc_abandon_after,
            blob_grace_seconds: gc_blob_grace},
           Kafun.FolderJob,

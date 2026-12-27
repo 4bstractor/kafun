@@ -34,6 +34,7 @@ config :kafun,
   bootstrap_keys: bootstrap_keys,
   bootstrap_buckets: bootstrap_buckets,
   gc_interval_ms: System.get_env("KAFUN_GC_INTERVAL_SEC", "3600") |> String.to_integer() |> Kernel.*(1000),
+  gc_sweep_at: System.get_env("KAFUN_GC_SWEEP_AT", "04:00"),
   gc_abandon_after_seconds: System.get_env("KAFUN_GC_ABANDON_AFTER_SEC", "86400") |> String.to_integer(),
   gc_blob_grace_seconds: System.get_env("KAFUN_GC_BLOB_GRACE_SEC", "3600") |> String.to_integer()
 

@@ -23,7 +23,8 @@ defmodule Kafun.Admin.StatusLive do
     [:kafun, :multipart, :complete],
     [:kafun, :multipart, :abort],
     [:kafun, :multipart, :upload_part_copy],
-    [:kafun, :gc, :run]
+    [:kafun, :gc, :run],
+    [:kafun, :gc, :sweep]
   ]
 
   @impl true
@@ -77,8 +78,8 @@ defmodule Kafun.Admin.StatusLive do
 
   @impl true
   def handle_event("run_gc", _params, socket) do
-    _result = Kafun.GC.run_now()
-    {:noreply, assign(socket, gc: Kafun.GC.status(), notice: {:info, "GC sweep complete"})}
+    Kafun.GC.start_now()
+    {:noreply, assign(socket, gc: Kafun.GC.status(), notice: {:info, "GC started"})}
   end
 
   ## Helpers
@@ -132,7 +133,7 @@ defmodule Kafun.Admin.StatusLive do
 
   defp event_label([:kafun, op, :stop]), do: "#{op}"
   defp event_label([:kafun, :multipart, sub]), do: "multipart.#{sub}"
-  defp event_label([:kafun, :gc, :run]), do: "gc.run"
+  defp event_label([:kafun, :gc, sub]), do: "gc.#{sub}"
   defp event_label(other), do: Enum.join(other, ".")
 
   @impl true
@@ -160,20 +161,37 @@ defmodule Kafun.Admin.StatusLive do
 
     <h2>Garbage collection</h2>
     <dl class="meta-grid">
-      <dt>Interval</dt>
+      <dt>Upload cleanup</dt>
       <dd>
         {if @gc.interval_ms == 0, do: "disabled (KAFUN_GC_INTERVAL_SEC=0)",
-              else: "#{div(@gc.interval_ms, 1000)}s"}
+              else: "every #{div(@gc.interval_ms, 1000)}s, next #{eta(@gc.next_tick_at)}"}
       </dd>
       <dt>Last run</dt>
       <dd>{format_date(@gc.last_run_at)} ({ago(@gc.last_run_at)})</dd>
-      <dt>Next tick</dt>
-      <dd>{eta(@gc.next_tick_at)}</dd>
-      <%= if @gc.last_result do %>
+      <%= if @gc.last_run_at do %>
         <dt>Abandoned uploads</dt><dd>{@gc.last_result.abandoned}</dd>
         <dt>Orphan part dirs</dt><dd>{@gc.last_result.orphans}</dd>
-        <dt>Orphan blobs</dt><dd>{@gc.last_result.orphan_blobs}</dd>
-        <dt>Sweep duration</dt><dd>{div(@gc.last_result.duration_us, 1000)} ms</dd>
+      <% end %>
+      <dt>Full sweep</dt>
+      <dd>
+        {cond do
+          @gc.sweeping? -> "running now"
+          @gc.next_sweep_at -> "daily, next #{eta(@gc.next_sweep_at)}"
+          true -> "off"
+        end}
+      </dd>
+      <dt>Last sweep</dt>
+      <dd>{format_date(@gc.last_sweep_at)} ({ago(@gc.last_sweep_at)})</dd>
+      <%= if @gc.last_sweep_at do %>
+        <dt>Files checked</dt><dd>{@gc.last_result.files}</dd>
+        <dt>Orphan files removed</dt><dd>{@gc.last_result.orphan_blobs}</dd>
+        <dt>Empty folders removed</dt><dd>{@gc.last_result.empty_dirs}</dd>
+        <dt>Files that aren't kafun's</dt><dd>{@gc.last_result.unknown}, left alone</dd>
+        <%= if @gc.last_result.refused > 0 do %>
+          <dt>Refused</dt>
+          <dd>{@gc.last_result.refused} files have no index row. Too many to be crashed uploads, so none were deleted. See the log.</dd>
+        <% end %>
+        <dt>Sweep duration</dt><dd>{div(@gc.last_result.sweep_us, 1_000_000)} s</dd>
       <% end %>
     </dl>
     <div class="row" style="margin-top: 0.75rem;">
