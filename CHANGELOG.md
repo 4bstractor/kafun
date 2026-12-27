@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-27
+
 ### Changed
 
 - **The full cleanup sweep runs once a day instead of every hour**, at
@@ -547,7 +549,8 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/4bstractor/kafun/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/4bstractor/kafun/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/4bstractor/kafun/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/4bstractor/kafun/compare/v0.11.0...v0.12.0
