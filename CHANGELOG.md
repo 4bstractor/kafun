@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-28
+
 ### Added
 
 - **`kafun-restore`, to bring back deleted files from a ZFS snapshot** (or
@@ -596,7 +598,8 @@ First tagged cut. Production-deployed on yomi since 2026-05-03.
 - Backup story still the docker-exec `Kafun.Backup.run/0` path; ZFS
   snapshot rework deferred.
 
-[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/4bstractor/kafun/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/4bstractor/kafun/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/4bstractor/kafun/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/4bstractor/kafun/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/4bstractor/kafun/compare/v0.13.1...v0.14.0
