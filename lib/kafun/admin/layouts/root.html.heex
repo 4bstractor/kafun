@@ -298,7 +298,12 @@
               const size = `${this.img.naturalWidth} × ${this.img.naturalHeight}`
               this.describe(this.full.hidden ? size : `smaller copy, ${size}`)
             })
-            on(this.img, "error", () => { this.img.hidden = true; this.error.hidden = false })
+            // No smaller copy after all: show the original rather than nothing.
+            on(this.img, "error", () => {
+              if (!this.full.hidden) return this.original()
+              this.img.hidden = true
+              this.error.hidden = false
+            })
           },
           destroyed() { this.off.abort(); this.near.disconnect() },
           watch() { this.el.querySelectorAll("img[data-lazy]:not([src])").forEach(img => this.near.observe(img)) },

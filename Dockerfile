@@ -49,7 +49,8 @@ RUN apk add --no-cache \
     libgcc \
     openssl \
     ca-certificates \
-    tzdata
+    tzdata \
+    vips-tools
 
 WORKDIR /app
 

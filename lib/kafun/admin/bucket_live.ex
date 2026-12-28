@@ -8,8 +8,8 @@ defmodule Kafun.Admin.BucketLive do
     router: Kafun.Admin.Router,
     statics: ~w(assets favicon.ico favicon.png)
 
-  alias Kafun.{FolderJob, Index, S3XML, Storage}
-  alias Kafun.Admin.{Copies, Signing}
+  alias Kafun.{Copies, FolderJob, Index, S3XML, Storage}
+  alias Kafun.Admin.Signing
 
   @page_size 100
 
@@ -355,22 +355,25 @@ defmodule Kafun.Admin.BucketLive do
     {:noreply, assign(socket, notice: notice, cache_control_field: value)}
   end
 
-  def handle_event("set_copies", %{"thumb" => thumb, "preview" => preview}, socket) do
-    fields = %{thumb: String.trim(thumb), preview: String.trim(preview)}
+  def handle_event("set_copies", %{"thumb" => thumb, "preview" => preview} = params, socket) do
+    patterns = %{thumb: String.trim(thumb), preview: String.trim(preview), make: params["make"] == "on"}
     bucket = socket.assigns.bucket
 
-    bad =
-      Enum.find_value([thumb: "Grid", preview: "Viewer"], fn {field, label} ->
-        with {:error, why} <- Copies.validate(fields[field]), do: "#{label}: #{why}. Nothing changed.", else: (_ -> nil)
-      end)
+    with {:grid, :ok} <- {:grid, Copies.validate(patterns.thumb)},
+         {:viewer, :ok} <- {:viewer, Copies.validate(patterns.preview)},
+         {:make, :ok} <-
+           {:make, if(patterns.make, do: Copies.check_making(bucket, patterns.thumb, patterns.preview), else: :ok)} do
+      :ok = Index.set_bucket_copy_patterns(bucket, patterns.thumb, patterns.preview, patterns.make)
 
-    socket = assign(socket, copies_form: fields)
-
-    if bad do
-      {:noreply, assign(socket, notice: {:error, bad})}
+      {:noreply,
+       socket
+       |> load_images()
+       |> assign(copies_form: patterns, notice: {:info, copies_saved(patterns, socket.assigns.entries)})}
     else
-      :ok = Index.set_bucket_copy_patterns(bucket, fields.thumb, fields.preview)
-      {:noreply, socket |> load_images() |> assign(notice: {:info, copies_saved(fields, socket.assigns.entries)})}
+      {field, {:error, why}} ->
+        label = %{grid: "Grid", viewer: "Viewer", make: "Can't make copies"}[field]
+        # The form shows what was typed even when refused, so it can be corrected.
+        {:noreply, assign(socket, copies_form: patterns, notice: {:error, "#{label}: #{why}. Nothing changed."})}
     end
   end
 
@@ -726,13 +729,13 @@ defmodule Kafun.Admin.BucketLive do
   # browser a page of new URLs.
   defp load_images(%{assigns: %{mode: "grid"} = assigns} = socket) do
     images = Enum.filter(assigns.entries, &image?(&1.key))
-    sign = &Signing.image_urls(&1, &2, identity: assigns[:current_identity])
+    opts = [identity: assigns[:current_identity]]
 
-    case sign.(assigns.bucket, Enum.map(images, & &1.key)) do
+    case Signing.image_urls(assigns.bucket, Enum.map(images, & &1.key), opts) do
       {:ok, full} ->
-        %{thumb: thumb, preview: preview} = Index.bucket_copy_patterns(assigns.bucket)
-        thumbs = copy_urls(thumb, images, sign)
-        previews = copy_urls(preview, images, sign)
+        patterns = Index.bucket_copy_patterns(assigns.bucket)
+        thumbs = Signing.copy_urls(patterns, :thumb, images, opts)
+        previews = Signing.copy_urls(patterns, :preview, images, opts)
 
         urls =
           Map.new(full, fn {key, url} ->
@@ -750,32 +753,17 @@ defmodule Kafun.Admin.BucketLive do
 
   # A pattern with a typo still saves fine, so say how it did on this page.
   defp copies_saved(%{thumb: "", preview: ""}, _), do: "Smaller copies are off; originals are shown"
+  defp copies_saved(%{make: true}, _), do: "Saved. Copies that are missing are made when first asked for"
 
-  defp copies_saved(fields, entries) do
+  defp copies_saved(patterns, entries) do
     images = Enum.filter(entries, &image?(&1.key))
 
     found =
-      for {field, label} <- [thumb: "grid", preview: "viewer"], fields[field] != "" do
-        "#{map_size(Copies.find(fields[field], images))} of #{length(images)} for the #{label}"
+      for {kind, label} <- [thumb: "grid", preview: "viewer"], patterns[kind] != "" do
+        "#{map_size(Copies.find(patterns, kind, images))} of #{length(images)} for the #{label}"
       end
 
     "Saved. Smaller copies found for the images on this page: #{Enum.join(found, ", ")}"
-  end
-
-  # Signed links to the smaller copies that exist, by the image's own key. If
-  # their bucket can't be signed for, there are none and the originals show.
-  defp copy_urls(pattern, images, sign) do
-    copies = Copies.find(pattern, images)
-
-    copies
-    |> Enum.group_by(fn {_, {bucket, _}} -> bucket end, fn {_, {_, copy}} -> copy end)
-    |> Enum.flat_map(fn {bucket, keys} ->
-      case sign.(bucket, keys) do
-        {:ok, urls} -> for {key, {_, copy}} <- copies, do: {key, urls[copy]}
-        {:error, :no_signing_key} -> []
-      end
-    end)
-    |> Map.new()
   end
 
   defp image?(key), do: String.downcase(Path.extname(key)) in @image_exts
@@ -795,6 +783,7 @@ defmodule Kafun.Admin.BucketLive do
   defp delete_object(bucket, key) do
     :ok = Index.delete(bucket, key)
     :ok = Storage.delete(root(), bucket, key)
+    :ok = Copies.cleanup(bucket, [key])
   end
 
   defp select_id(key), do: "select-" <> Base.url_encode64(key, padding: false)
@@ -1172,7 +1161,8 @@ defmodule Kafun.Admin.BucketLive do
                         data-src={image.view} data-full={image.view != image.full && image.full} data-name={relative_label(e.key, @prefix)}
                         data-size={humanize_bytes(e.size)} data-href={~p"/buckets/#{@bucket}/#{e.key}"}
                         aria-label={"View #{e.key}"}>
-                  <img data-lazy={image.thumb} alt="" decoding="async" />
+                  <img data-lazy={image.thumb} data-full={image.thumb != image.full && image.full} alt="" decoding="async"
+                       onerror="if (this.dataset.full) { this.src = this.dataset.full; this.removeAttribute('data-full') }" />
                 </button>
               <% else %>
                 <.link class="thumb thumb-icon" navigate={~p"/buckets/#{@bucket}/#{e.key}"}>{file_icon(e.key)}</.link>
@@ -1299,12 +1289,18 @@ defmodule Kafun.Admin.BucketLive do
                  maxlength="1024" style="max-width: 420px;" placeholder="my-previews/{name}/1600.jpg" />
           <button type="submit" class="btn btn-primary">Save</button>
         </div>
+        <label class="row" style="margin-top: 0.75rem;">
+          <input type="checkbox" name="make" checked={@copies_form.make} />
+          Make the ones that are missing, and delete copies along with their image
+        </label>
       </form>
       <p style="color: #8b949e; font-size: 0.85rem; margin-bottom: 0;">
         If an application already stores smaller versions of these images, say where, bucket first, and the
         grid and viewer load those. <code>{"{name}"}</code> is the image's key without its extension,
         <code>{"{key}"}</code> the whole key. An image with no copy, or one older than itself, shows the original.
-        Deleting an image here does not delete its copies.
+        When kafun makes them, it does so the first time a copy is asked for, here or over S3: a 240 px square
+        for the grid, up to 1600 px for the viewer. They need a bucket that holds nothing else, and anyone who
+        can read that bucket can see them.
       </p>
     </div>
 

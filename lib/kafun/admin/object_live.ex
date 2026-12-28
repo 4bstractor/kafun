@@ -9,7 +9,7 @@ defmodule Kafun.Admin.ObjectLive do
     statics: ~w(assets favicon.ico favicon.png)
 
   alias Kafun.Admin.Signing
-  alias Kafun.{Index, Storage}
+  alias Kafun.{Copies, Index, Storage}
 
   @impl true
   def mount(%{"bucket" => bucket, "key_parts" => parts}, _session, socket) do
@@ -40,6 +40,7 @@ defmodule Kafun.Admin.ObjectLive do
   def handle_event("delete", _params, socket) do
     :ok = Storage.delete(root(), socket.assigns.bucket, socket.assigns.key)
     :ok = Index.delete(socket.assigns.bucket, socket.assigns.key)
+    :ok = Copies.cleanup(socket.assigns.bucket, [socket.assigns.key])
 
     parent = parent_prefix(socket.assigns.key)
 
@@ -178,6 +179,7 @@ defmodule Kafun.Admin.ObjectLive do
 
             :ok = Storage.delete(root(), bucket, old_key)
             :ok = Index.delete(bucket, old_key)
+            :ok = Copies.cleanup(bucket, [old_key])
 
             {:noreply, push_navigate(socket, to: ~p"/buckets/#{bucket}/#{new_key}")}
 
@@ -229,6 +231,13 @@ defmodule Kafun.Admin.ObjectLive do
   end
 
   defp image?(_, _), do: false
+
+  defp copy_url(bucket, key, meta, identity) do
+    bucket
+    |> Index.bucket_copy_patterns()
+    |> Signing.copy_urls(:preview, [%{key: key, etag: meta.etag, mtime: meta.mtime}], identity: identity)
+    |> Map.get(key)
+  end
 
   # Image previews and the download link are fetched by the *browser*, which
   # has no session on the S3 port — so both go out as presigned URLs. See
@@ -314,8 +323,14 @@ defmodule Kafun.Admin.ObjectLive do
     <% end %>
 
     <%= if image?(@meta, @key) do %>
+      <% full = preview_url(@bucket, @key, @current_identity) %>
+      <% copy = copy_url(@bucket, @key, @meta, @current_identity) %>
       <div class="preview" style="margin-bottom: 1.25rem;">
-        <img src={preview_url(@bucket, @key, @current_identity)} alt={@key} />
+        <img src={copy || full} data-full={copy && full} alt={@key}
+             onerror="if (this.dataset.full) { this.src = this.dataset.full; this.removeAttribute('data-full') }" />
+        <p :if={copy} style="margin: 0.5rem 0 0;">
+          A smaller copy. <a href={full} target="_blank" rel="noopener">Open the original</a> ({humanize_bytes(@meta.size)})
+        </p>
       </div>
     <% end %>
 

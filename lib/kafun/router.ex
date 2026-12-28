@@ -28,7 +28,7 @@ defmodule Kafun.Router do
   use Plug.Router
   require Logger
 
-  alias Kafun.{Auth, Index, Multipart, ObjectHeaders, S3XML, Storage}
+  alias Kafun.{Auth, Copies, Index, Multipart, ObjectHeaders, S3XML, Storage}
 
   plug Plug.Logger, log: :info
   plug :stamp_request
@@ -615,9 +615,12 @@ defmodule Kafun.Router do
   defp do_get(conn, bucket, key) do
     started = System.monotonic_time(:microsecond)
 
-    case Index.get(bucket, key) do
+    case Copies.ensure(bucket, key, Index.get(bucket, key)) do
       :not_found ->
         error(conn, 404, "NoSuchKey", key)
+
+      {:error, :busy} ->
+        error(conn, 503, "SlowDown", "too many smaller copies are being made; try again")
 
       {:ok, meta} ->
         case eval_get_preconditions(conn, meta) do
@@ -669,9 +672,12 @@ defmodule Kafun.Router do
   end
 
   defp do_head(conn, bucket, key) do
-    case Index.get(bucket, key) do
+    case Copies.ensure(bucket, key, Index.get(bucket, key)) do
       :not_found ->
         error(conn, 404, "NoSuchKey", key)
+
+      {:error, :busy} ->
+        error(conn, 503, "SlowDown", "too many smaller copies are being made; try again")
 
       {:ok, meta} ->
         case eval_get_preconditions(conn, meta) do
@@ -692,6 +698,7 @@ defmodule Kafun.Router do
   defp do_delete(conn, bucket, key) do
     Storage.delete(root(), bucket, key)
     Index.delete(bucket, key)
+    Copies.cleanup(bucket, [key])
     emit([:delete, :stop], %{}, %{bucket: bucket, key: key})
     send_resp(conn, 204, "")
   end
@@ -799,6 +806,7 @@ defmodule Kafun.Router do
   end
 
   defp run_delete_objects(bucket, keys) do
+    {ok, errs} =
     Enum.reduce(keys, {[], []}, fn key, {ok, errs} ->
       cond do
         not Storage.valid_key?(key) ->
@@ -810,6 +818,9 @@ defmodule Kafun.Router do
           {[key | ok], errs}
       end
     end)
+
+    Copies.cleanup(bucket, ok)
+    {ok, errs}
   end
 
   defp list_multipart_uploads(conn, bucket) do

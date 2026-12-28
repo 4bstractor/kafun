@@ -29,6 +29,7 @@ defmodule Kafun.Application do
            abandon_after_seconds: gc_abandon_after,
            blob_grace_seconds: gc_blob_grace},
           Kafun.FolderJob,
+          Kafun.Copies.Maker,
           {Bandit, plug: Kafun.Router, port: port, ip: parse_ip(host)},
           Kafun.Admin.Endpoint
         ]

@@ -31,6 +31,9 @@ defmodule Kafun.Index do
   # request touches it, so otherwise every GET is also a write.
   @touch_every_seconds 60
 
+  # Placeholders in the `get_any` statement.
+  @get_any 10
+
   defmodule State do
     @moduledoc false
     defstruct [:conn, :stmts, touched: %{}]
@@ -462,12 +465,18 @@ defmodule Kafun.Index do
     end
   end
 
-  @doc "Where the admin UI finds smaller copies of this bucket's images: `Kafun.Admin.Copies`."
-  @spec bucket_copy_patterns(String.t()) :: %{thumb: String.t(), preview: String.t()}
+  @doc "Where the smaller copies of this bucket's images are: `Kafun.Copies`."
+  @spec bucket_copy_patterns(String.t()) :: Kafun.Copies.patterns()
   def bucket_copy_patterns(bucket), do: read({:bucket_copy_patterns, bucket})
 
-  def set_bucket_copy_patterns(bucket, thumb, preview),
-    do: write({:set_bucket_copy_patterns, bucket, thumb, preview})
+  def set_bucket_copy_patterns(bucket, thumb, preview, make \\ false),
+    do: write({:set_bucket_copy_patterns, bucket, thumb, preview, make})
+
+  @doc "The buckets whose copies kafun makes, with their patterns."
+  def making_buckets, do: read(:making_buckets)
+
+  @doc "Which of up to #{@get_any} keys exist, as listing rows."
+  def get_any(bucket, keys) when length(keys) <= @get_any, do: read({:get_any, bucket, keys})
 
   ## Server
 
@@ -523,7 +532,8 @@ defmodule Kafun.Index do
         public_read INTEGER NOT NULL DEFAULT 0,
         default_cache_control TEXT NOT NULL DEFAULT '',
         thumb_pattern TEXT NOT NULL DEFAULT '',
-        preview_pattern TEXT NOT NULL DEFAULT ''
+        preview_pattern TEXT NOT NULL DEFAULT '',
+        make_copies INTEGER NOT NULL DEFAULT 0
       ) WITHOUT ROWID
       """)
 
@@ -598,7 +608,8 @@ defmodule Kafun.Index do
         "ALTER TABLE uploads ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE buckets ADD COLUMN default_cache_control TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE buckets ADD COLUMN thumb_pattern TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE buckets ADD COLUMN preview_pattern TEXT NOT NULL DEFAULT ''"
+        "ALTER TABLE buckets ADD COLUMN preview_pattern TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE buckets ADD COLUMN make_copies INTEGER NOT NULL DEFAULT 0"
       ],
       fn sql ->
         case Sqlite3.execute(conn, sql) do
@@ -675,9 +686,16 @@ defmodule Kafun.Index do
       bucket_default_cache_control:
         prep(conn, "SELECT default_cache_control FROM buckets WHERE name = ? LIMIT 1"),
       bucket_copy_patterns:
-        prep(conn, "SELECT thumb_pattern, preview_pattern FROM buckets WHERE name = ? LIMIT 1"),
+        prep(conn, "SELECT thumb_pattern, preview_pattern, make_copies FROM buckets WHERE name = ? LIMIT 1"),
+      making_buckets:
+        prep(conn, "SELECT name, thumb_pattern, preview_pattern FROM buckets WHERE make_copies = 1"),
+      get_any:
+        prep(conn, """
+        SELECT key, size, etag, mtime FROM objects
+        WHERE bucket = ? AND key IN (#{Enum.map_join(1..@get_any, ", ", fn _ -> "?" end)})
+        """),
       set_bucket_copy_patterns:
-        prep(conn, "UPDATE buckets SET thumb_pattern = ?, preview_pattern = ? WHERE name = ?"),
+        prep(conn, "UPDATE buckets SET thumb_pattern = ?, preview_pattern = ?, make_copies = ? WHERE name = ?"),
       set_bucket_default_cache_control:
         prep(conn, "UPDATE buckets SET default_cache_control = ? WHERE name = ?"),
       set_bucket_public_read: prep(conn, "UPDATE buckets SET public_read = ? WHERE name = ?"),
@@ -946,13 +964,28 @@ defmodule Kafun.Index do
   end
 
   def handle_call({:bucket_copy_patterns, name}, _from, state) do
-    [thumb, preview] = fetch_one(state, :bucket_copy_patterns, [name]) || ["", ""]
-    {:reply, %{thumb: thumb, preview: preview}, state}
+    [thumb, preview, make] = fetch_one(state, :bucket_copy_patterns, [name]) || ["", "", 0]
+    {:reply, %{thumb: thumb, preview: preview, make: make == 1}, state}
   end
 
-  def handle_call({:set_bucket_copy_patterns, name, thumb, preview}, _from, state) do
-    run(state, :set_bucket_copy_patterns, [thumb, preview, name])
+  def handle_call({:set_bucket_copy_patterns, name, thumb, preview, make}, _from, state) do
+    run(state, :set_bucket_copy_patterns, [thumb, preview, bool_to_int(make), name])
     {:reply, :ok, state}
+  end
+
+  def handle_call(:making_buckets, _from, state) do
+    rows = fetch_all(state, :making_buckets, [])
+    {:reply, for([b, thumb, preview] <- rows, do: %{bucket: b, thumb: thumb, preview: preview}), state}
+  end
+
+  def handle_call({:get_any, bucket, keys}, _from, state) do
+    padded = keys ++ List.duplicate(nil, @get_any - length(keys))
+
+    rows =
+      for [k, size, etag, mtime] <- fetch_all(state, :get_any, [bucket | padded]),
+          do: %{key: k, size: size, etag: etag, mtime: mtime}
+
+    {:reply, rows, state}
   end
 
   def handle_call({:set_bucket_default_cache_control, name, value}, _from, state) do

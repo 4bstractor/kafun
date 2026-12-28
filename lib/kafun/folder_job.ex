@@ -38,7 +38,7 @@ defmodule Kafun.FolderJob do
 
   use GenServer
   require Logger
-  alias Kafun.{GC, Index, Storage}
+  alias Kafun.{Copies, GC, Index, Storage}
 
   @name __MODULE__
   @topic "folder_job"
@@ -276,6 +276,8 @@ defmodule Kafun.FolderJob do
           if moved?, do: acc, else: [{l.file.key, "changed while this ran, so it was left in place"} | acc]
       end
 
+    # Copies are found by key, so the old ones are of no use to the moved image.
+    Copies.cleanup(bucket, for({l, true} <- Enum.zip(linked, moved), do: l.file.key))
     {Enum.count(moved, & &1), failures ++ Enum.reverse(skipped)}
   end
 
@@ -301,6 +303,7 @@ defmodule Kafun.FolderJob do
           if deleted?, do: acc, else: [{f.file.key, "changed while this ran, so it was kept"} | acc]
       end
 
+    Copies.cleanup(bucket, for({f, true} <- Enum.zip(found, deleted), do: f.file.key))
     {Enum.count(deleted, & &1), failures ++ Enum.reverse(skipped)}
   end
 

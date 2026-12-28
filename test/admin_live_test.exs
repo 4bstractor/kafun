@@ -871,7 +871,28 @@ defmodule KafunAdminLiveTest do
         assert html =~ "Viewer:" and html =~ why
       end
 
-      assert Index.bucket_copy_patterns("upbucket") == %{thumb: "thumbs/{name}.jpg", preview: ""}
+      assert Index.bucket_copy_patterns("upbucket") == %{thumb: "thumbs/{name}.jpg", preview: "", make: false}
+    end
+
+    test "making them is refused with a reason, or shown for every image" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?view=grid&q=.png")
+      make = &(lv |> form("#copies-form", %{thumb: &1, preview: "", make: "on"}) |> render_submit())
+      Application.put_env(:kafun, :thumbnailer, "sh")
+      on_exit(fn -> Application.delete_env(:kafun, :thumbnailer) end)
+
+      assert make.("upbucket/{name}.jpg") =~ "a bucket of their own"
+      assert %{make: false, thumb: ""} = Index.bucket_copy_patterns("upbucket")
+
+      :ok = Index.ensure_bucket("fresh")
+      html = make.("fresh/{key}.jpg")
+      assert html =~ "made when first asked for"
+      # Not there yet, but they will be once the browser asks.
+      assert Enum.all?(sources(html), &(&1 =~ "/fresh/"))
+      assert {:ok, _, html} = live(build_conn(), "/buckets/upbucket/a.png")
+      refute html =~ "A smaller copy"
+      :ok = Index.set_bucket_copy_patterns("upbucket", "", "previews/{name}/1600.jpg", false)
+      assert {:ok, _, html} = live(build_conn(), "/buckets/upbucket/a.png")
+      assert html =~ "A smaller copy" and html =~ "/previews/a/1600.jpg"
     end
 
     test "a copies bucket nobody can sign for falls back to the originals" do
