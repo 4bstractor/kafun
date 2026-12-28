@@ -161,3 +161,20 @@ Errors are XML with a `<Code>` and a `<Message>`.
 | `403 InvalidAccessKeyId` | The signing key is unknown or revoked. |
 | `404 NoSuchBucket` | The bucket doesn't exist. |
 | `412 PreconditionFailed` | The URL was write-once and the object already exists. |
+
+## Choosing the file name, or other response headers
+
+A signed link can say how the file is presented. In boto3, to download it under
+a name of your choice:
+
+```python
+s3.generate_presigned_url("get_object", Params={
+    "Bucket": "photos", "Key": "6b31b83d.png",
+    "ResponseContentDisposition": 'attachment; filename="cat.png"',
+})
+```
+
+`ResponseContentType`, `ResponseCacheControl`, `ResponseContentEncoding`,
+`ResponseContentLanguage` and `ResponseExpires` work the same way. They are part
+of the signature, so nobody can change them afterwards. An unsigned request
+can't use them, even on a public bucket: that is `400 InvalidRequest`.

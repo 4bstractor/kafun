@@ -18,10 +18,13 @@ defmodule Kafun.Admin.ObjectLive do
     case Index.get(bucket, key) do
       {:ok, meta} ->
         {:ok,
-         assign(socket,
+         socket
+         |> load_image_info(bucket, key, meta)
+         |> assign(
            bucket: bucket,
            key: key,
            meta: meta,
+           image_info: [],
            edit_mode: nil,
            form_content_type: meta.content_type || "",
            form_meta_text: meta_to_text(Map.get(meta, :meta, %{})),
@@ -34,6 +37,13 @@ defmodule Kafun.Admin.ObjectLive do
       :not_found ->
         {:ok, push_navigate(socket, to: ~p"/buckets/#{bucket}")}
     end
+  end
+
+  # Runs a program, so not while the page waits.
+  defp load_image_info(socket, bucket, key, meta) do
+    if connected?(socket) and image?(meta, key),
+      do: start_async(socket, :image_info, fn -> Kafun.ImageInfo.read(bucket, key) end),
+      else: socket
   end
 
   @impl true
@@ -58,35 +68,14 @@ defmodule Kafun.Admin.ObjectLive do
     {:noreply, assign(socket, share_menu_open: false)}
   end
 
-  def handle_event("share_link", %{"expires" => expires}, socket) do
-    seconds = String.to_integer(expires)
-    identity = socket.assigns.current_identity
+  def handle_event("share_link", %{"expires" => expires}, socket),
+    do: {:noreply, share(socket, String.to_integer(expires), nil)}
 
-    opts = [expires_in: seconds, identity: identity]
-
-    case Signing.object_url(socket.assigns.bucket, socket.assigns.key, opts) do
-      {:ok, url} ->
-        {:noreply,
-         assign(socket,
-           share_menu_open: false,
-           notice: nil,
-           share_link: %{
-             url: url,
-             label: expiry_label(seconds),
-             signed_by: signed_by(url)
-           }
-         )}
-
-      {:error, :no_signing_key} ->
-        {:noreply,
-         assign(socket,
-           share_menu_open: false,
-           share_link: nil,
-           notice:
-             {:error,
-              "No access key can sign a link for this bucket. Generate one on the Keys page and grant it read on #{socket.assigns.bucket}, or make the bucket public-read."}
-         )}
-    end
+  # The box under a link: save the file under a name rather than open it.
+  def handle_event("share_download", params, socket) do
+    name = params |> Map.get("name", "") |> String.trim()
+    name = if name == "", do: Path.basename(socket.assigns.key), else: name
+    {:noreply, share(socket, socket.assigns.share_link.seconds, if(params["download"] == "on", do: name))}
   end
 
   def handle_event("edit", %{"mode" => mode}, socket) do
@@ -189,7 +178,41 @@ defmodule Kafun.Admin.ObjectLive do
     end
   end
 
+  @impl true
+  def handle_async(:image_info, {:ok, {:ok, info}}, socket), do: {:noreply, assign(socket, image_info: info)}
+  # A file that can't be read, or no vipsheader here: the page does without.
+  def handle_async(:image_info, _, socket), do: {:noreply, socket}
+
   ## Helpers
+
+  defp share(socket, seconds, download_as) do
+    %{bucket: bucket, key: key, current_identity: identity} = socket.assigns
+
+    case Signing.object_url(bucket, key, expires_in: seconds, identity: identity, download_as: download_as) do
+      {:ok, url} ->
+        assign(socket,
+          share_menu_open: false,
+          notice: nil,
+          share_link: %{
+            url: url,
+            label: expiry_label(seconds),
+            seconds: seconds,
+            signed_by: signed_by(url),
+            signed?: url =~ "X-Amz-Signature=",
+            download_as: download_as
+          }
+        )
+
+      {:error, :no_signing_key} ->
+        assign(socket,
+          share_menu_open: false,
+          share_link: nil,
+          notice:
+            {:error,
+             "No access key can sign a link for this bucket. Generate one on the Keys page and grant it read on #{bucket}, or make the bucket public-read."}
+        )
+    end
+  end
 
   defp root, do: Application.fetch_env!(:kafun, :root)
 
@@ -334,6 +357,15 @@ defmodule Kafun.Admin.ObjectLive do
       </div>
     <% end %>
 
+    <%= if @image_info != [] do %>
+      <h2>Image</h2>
+      <dl class="meta-grid" id="image-info">
+        <%= for {label, value} <- @image_info do %>
+          <dt>{label}</dt><dd>{value}</dd>
+        <% end %>
+      </dl>
+    <% end %>
+
     <h2>Metadata</h2>
     <dl class="meta-grid">
       <dt>Size</dt><dd>{humanize_bytes(@meta.size)} <span class="pill">{@meta.size} bytes</span></dd>
@@ -386,6 +418,13 @@ defmodule Kafun.Admin.ObjectLive do
              onclick="this.select()" />
       <span class="pill">expires {@share_link.label}</span>
     </div>
+    <form :if={@share_link && @share_link.signed?} id="share-download" class="row" style="margin-top: 0.5rem;"
+          phx-change="share_download" phx-submit="share_download">
+      <label><input type="checkbox" name="download" checked={@share_link.download_as != nil} /> Save it as</label>
+      <input type="text" name="name" value={@share_link.download_as || Path.basename(@key)} maxlength="200"
+             aria-label="File name" autocomplete="off" phx-debounce="400" style="max-width: 320px;" />
+      <span style="color: #8b949e; font-size: 0.8rem;">instead of opening it in the browser</span>
+    </form>
     <p :if={@share_link} style="color: #8b949e; font-size: 0.8rem; margin-top: 0.4rem;">
       Anyone with this link can download the object until it expires. It
       cannot be revoked short of rotating <code>{@share_link.signed_by}</code>.

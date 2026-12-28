@@ -96,6 +96,14 @@ defmodule Kafun.Auth do
   def auth_disabled?, do: Application.get_env(:kafun, :auth_disabled?, false)
 
   @doc """
+  Whether the request carries a valid signature. `authorize/2` saying `:ok` is
+  not that: it also lets anonymous reads of a public bucket through, whatever
+  stray `X-Amz-*` parameters they have.
+  """
+  @spec signed?(Plug.Conn.t()) :: boolean()
+  def signed?(conn), do: auth_disabled?() or match?({:ok, _}, SigV4.verify(conn, &lookup_secret/1))
+
+  @doc """
   Same as `authorize/2` but at the *service* level (no bucket — e.g. ListAllMyBuckets,
   or CreateBucket where the bucket doesn't yet exist). Returns `:ok` if the
   caller has any active grant; for `CreateBucket` the caller must hold a

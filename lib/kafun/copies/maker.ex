@@ -3,10 +3,7 @@ defmodule Kafun.Copies.Maker do
   Makes smaller copies of images with libvips' `vipsthumbnail`, for
   `Kafun.Copies`.
 
-  A separate program rather than a NIF: image decoders are where crashes and
-  worse live, and this way a bad file costs one failed copy, not the server. It
-  gets a time and memory limit, only formats we recognise by their first bytes,
-  and libvips' untrusted loaders are off.
+  How the program is kept on a short leash is `Kafun.Vips`.
 
   The sizes are imouto's, so that its existing copies and ours match: a 240 px
   centre crop at quality 85, and at most 1600 px, never enlarged, at quality 88.
@@ -17,13 +14,11 @@ defmodule Kafun.Copies.Maker do
 
   use GenServer
   require Logger
-  alias Kafun.{Copies, Index, Storage}
+  alias Kafun.{Copies, Index, Storage, Vips}
 
   @name __MODULE__
   @running 4
   @queue 500
-  @seconds 30
-  @memory_kb 2_097_152
   @retry_bad_after 600
 
   @args %{
@@ -35,7 +30,7 @@ defmodule Kafun.Copies.Maker do
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: @name)
 
-  def available?, do: System.find_executable(program()) != nil
+  def available?, do: Vips.available?(:thumbnail)
 
   @doc "Make `{bucket, key}` from the image in `job`, and wait for it."
   @spec make(job(), {String.t(), String.t()}) :: :ok | {:error, term()}
@@ -45,16 +40,10 @@ defmodule Kafun.Copies.Maker do
       else: {:error, :off}
   end
 
-  defp program, do: Application.get_env(:kafun, :thumbnailer, "vipsthumbnail")
-  defp root, do: Application.fetch_env!(:kafun, :root)
-  # Beside the blobs so that the image can be hard-linked in; the leading dot
-  # keeps it out of GC's walk and off the bucket names.
-  defp workdir, do: Path.join(root(), ".renders")
-
   @impl true
   def init(_opts) do
     Process.flag(:trap_exit, true)
-    File.rm_rf(workdir())
+    Vips.clean_up()
     {:ok, %{waiting: %{}, queue: :queue.new(), running: %{}, bad: %{}}}
   end
 
@@ -123,19 +112,15 @@ defmodule Kafun.Copies.Maker do
 
   defp render({source, image, kind}, {bucket, key}) do
     started = System.monotonic_time(:microsecond)
-    dir = Path.join(workdir(), Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
-    input = Path.join(dir, "in")
 
-    try do
-      # A hard link pins these bytes whatever happens to the image meanwhile,
-      # and keeps its name, which can hold anything, off a command line.
-      with :ok <- File.mkdir_p(dir),
-           :ok <- :file.make_link(Storage.blob_path(root(), source, image.key), input),
-           :ok <- recognised(input),
-           :ok <- shrink(dir, kind),
+    Vips.with_image(source, image.key, fn dir ->
+      out = Path.join(dir, "out.jpg")
+
+      with {:ok, _} <- Vips.run(:thumbnail, dir, "in " <> Map.fetch!(@args, kind)),
+           true <- File.exists?(out) || {:error, :no_output},
            :ok <- unchanged(source, image),
            :ok <- free(bucket, key) do
-        {:ok, size, etag} = Storage.import_file(root(), bucket, key, Path.join(dir, "out.jpg"))
+        {:ok, size, etag} = Storage.import_file(Application.fetch_env!(:kafun, :root), bucket, key, out)
 
         :ok =
           Index.put(bucket, key, size, etag, "image/jpeg", System.system_time(:second), Copies.source_meta(image.etag))
@@ -144,37 +129,7 @@ defmodule Kafun.Copies.Maker do
         :telemetry.execute([:kafun, :copy_made, :stop], %{size: size, duration: duration}, %{bucket: bucket, key: key, kind: kind})
         :ok
       end
-    after
-      File.rm_rf(dir)
-    end
-  end
-
-  # By content: a file called .png can be anything, and libvips would guess.
-  defp recognised(path) do
-    {:ok, head} = File.open(path, [:read, :binary], &IO.binread(&1, 12))
-
-    case head do
-      <<0x89, "PNG\r\n", 0x1A, "\n", _::binary>> -> :ok
-      <<0xFF, 0xD8, 0xFF, _::binary>> -> :ok
-      <<"GIF8", _::binary>> -> :ok
-      <<"RIFF", _::binary-size(4), "WEBP">> -> :ok
-      _ -> {:error, {:bad_image, "not a PNG, JPEG, GIF or WebP file"}}
-    end
-  end
-
-  # Every part of this command line is ours.
-  defp shrink(dir, kind) do
-    script =
-      "ulimit -v #{@memory_kb}; exec nice -n 10 timeout #{@seconds} '#{program()}' in #{Map.fetch!(@args, kind)}"
-
-    env = [{"VIPS_BLOCK_UNTRUSTED", "1"}, {"VIPS_CONCURRENCY", "1"}]
-
-    case System.cmd("sh", ["-c", script], cd: dir, env: env, stderr_to_stdout: true) do
-      {_, 0} -> if File.exists?(Path.join(dir, "out.jpg")), do: :ok, else: {:error, :no_output}
-      # Killed, by the time limit or otherwise: says nothing about the image.
-      {_, code} when code in [124, 126, 127] or code >= 128 and code != 255 -> {:error, {:exit, code}}
-      {output, _} -> {:error, {:bad_image, String.slice(output, 0, 300)}}
-    end
+    end)
   end
 
   # Deleted or replaced while we worked: this copy would be of the old one.

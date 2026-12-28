@@ -37,7 +37,7 @@ defmodule Kafun.Admin.Signing do
   """
 
   alias Kafun.Auth.SigV4
-  alias Kafun.Index
+  alias Kafun.{Index, ObjectHeaders}
 
   @default_expires_in 900
 
@@ -56,6 +56,8 @@ defmodule Kafun.Admin.Signing do
   `opts`:
     * `:expires_in` — seconds, default 900
     * `:identity` — the signed-in `Kafun.Admin.Accounts.identity()`, if any
+    * `:download_as` — a filename: the link saves the file under that name
+      instead of opening it. Needs a signature, so an unsigned link ignores it
   """
   @spec object_url(String.t(), String.t(), keyword()) ::
           {:ok, String.t()} | {:error, :no_signing_key}
@@ -65,6 +67,12 @@ defmodule Kafun.Admin.Signing do
 
     case signing_key(bucket, Keyword.get(opts, :identity)) do
       {:ok, id, secret} ->
+        base =
+          case opts[:download_as] do
+            nil -> base
+            name -> base <> "?" <> URI.encode_query(%{"response-content-disposition" => ObjectHeaders.attachment(name)}, :rfc3986)
+          end
+
         {:ok,
          SigV4.presign(:get, base, access_key: id, secret_key: secret, expires_in: expires_in)}
 
