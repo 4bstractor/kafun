@@ -462,6 +462,13 @@ defmodule Kafun.Index do
     end
   end
 
+  @doc "Where the admin UI finds smaller copies of this bucket's images: `Kafun.Admin.Copies`."
+  @spec bucket_copy_patterns(String.t()) :: %{thumb: String.t(), preview: String.t()}
+  def bucket_copy_patterns(bucket), do: read({:bucket_copy_patterns, bucket})
+
+  def set_bucket_copy_patterns(bucket, thumb, preview),
+    do: write({:set_bucket_copy_patterns, bucket, thumb, preview})
+
   ## Server
 
   @impl true
@@ -514,7 +521,9 @@ defmodule Kafun.Index do
         name        TEXT PRIMARY KEY,
         created_at  INTEGER NOT NULL,
         public_read INTEGER NOT NULL DEFAULT 0,
-        default_cache_control TEXT NOT NULL DEFAULT ''
+        default_cache_control TEXT NOT NULL DEFAULT '',
+        thumb_pattern TEXT NOT NULL DEFAULT '',
+        preview_pattern TEXT NOT NULL DEFAULT ''
       ) WITHOUT ROWID
       """)
 
@@ -587,7 +596,9 @@ defmodule Kafun.Index do
         "ALTER TABLE access_keys ADD COLUMN admin_ui INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE objects ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE uploads ADD COLUMN headers TEXT NOT NULL DEFAULT '{}'",
-        "ALTER TABLE buckets ADD COLUMN default_cache_control TEXT NOT NULL DEFAULT ''"
+        "ALTER TABLE buckets ADD COLUMN default_cache_control TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE buckets ADD COLUMN thumb_pattern TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE buckets ADD COLUMN preview_pattern TEXT NOT NULL DEFAULT ''"
       ],
       fn sql ->
         case Sqlite3.execute(conn, sql) do
@@ -663,6 +674,10 @@ defmodule Kafun.Index do
       bucket_public_read: prep(conn, "SELECT public_read FROM buckets WHERE name = ? LIMIT 1"),
       bucket_default_cache_control:
         prep(conn, "SELECT default_cache_control FROM buckets WHERE name = ? LIMIT 1"),
+      bucket_copy_patterns:
+        prep(conn, "SELECT thumb_pattern, preview_pattern FROM buckets WHERE name = ? LIMIT 1"),
+      set_bucket_copy_patterns:
+        prep(conn, "UPDATE buckets SET thumb_pattern = ?, preview_pattern = ? WHERE name = ?"),
       set_bucket_default_cache_control:
         prep(conn, "UPDATE buckets SET default_cache_control = ? WHERE name = ?"),
       set_bucket_public_read: prep(conn, "UPDATE buckets SET public_read = ? WHERE name = ?"),
@@ -928,6 +943,16 @@ defmodule Kafun.Index do
       end
 
     {:reply, reply, state}
+  end
+
+  def handle_call({:bucket_copy_patterns, name}, _from, state) do
+    [thumb, preview] = fetch_one(state, :bucket_copy_patterns, [name]) || ["", ""]
+    {:reply, %{thumb: thumb, preview: preview}, state}
+  end
+
+  def handle_call({:set_bucket_copy_patterns, name, thumb, preview}, _from, state) do
+    run(state, :set_bucket_copy_patterns, [thumb, preview, name])
+    {:reply, :ok, state}
   end
 
   def handle_call({:set_bucket_default_cache_control, name, value}, _from, state) do

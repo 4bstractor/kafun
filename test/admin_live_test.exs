@@ -813,6 +813,83 @@ defmodule KafunAdminLiveTest do
     end
   end
 
+  describe "BucketLive smaller copies (tame #101)" do
+    setup do
+      for b <- ["thumbs", "previews"], do: :ok = Index.ensure_bucket(b)
+      for k <- ["a.png", "d/b c+.png", "old.png", "none.png"], do: :ok = Index.put("upbucket", k, 10, "e", nil, 100)
+      # `old.png` was replaced after its copy was made.
+      for {k, t} <- [{"a.jpg", 100}, {"d/b c+.jpg", 200}, {"old.jpg", 99}],
+          do: :ok = Index.put("thumbs", k, 1, "e", nil, t)
+
+      :ok = Index.put("previews", "a/1600.jpg", 1, "e", nil, 100)
+      :ok
+    end
+
+    defp save_copies(lv, thumb, preview),
+      do: lv |> form("#copies-form", %{thumb: thumb, preview: preview}) |> render_submit()
+
+    test "the grid uses them, except where missing or older than the image" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?view=grid&q=.png")
+      html = save_copies(lv, " thumbs/{name}.jpg ", "previews/{name}/1600.jpg")
+      assert html =~ "2 of 4 for the grid, 1 of 4 for the viewer"
+
+      assert [a, deep, none, old] = sources(html)
+      assert a =~ "/thumbs/a.jpg"
+      assert deep =~ "/thumbs/d/b%20c%2B.jpg"
+      assert none =~ "/upbucket/none.png"
+      assert old =~ "/upbucket/old.png"
+
+      # The viewer shows the preview and can still get at the original.
+      viewer = fn key ->
+        [src, full] =
+          for attr <- ["data-src", "data-full"],
+              do: lv |> element(~s|button[aria-label="View #{key}"]|) |> render() |> LazyHTML.from_fragment() |> LazyHTML.attribute(attr) |> List.first()
+
+        {src, full}
+      end
+
+      assert {src, full} = viewer.("a.png")
+      assert src =~ "/previews/a/1600.jpg" and full =~ "/upbucket/a.png"
+      assert {src, nil} = viewer.("old.png")
+      assert src =~ "/upbucket/old.png"
+
+      # Saved, and turned off again.
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket?view=grid&q=.png")
+      assert hd(sources(html)) =~ "/thumbs/a.jpg"
+      html = save_copies(lv, "", "")
+      assert html =~ "originals are shown"
+      assert Enum.all?(sources(html), &(&1 =~ "/upbucket/"))
+    end
+
+    test "a pattern that can't work is refused and changes nothing" do
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket?view=grid")
+      save_copies(lv, "thumbs/{name}.jpg", "")
+
+      for {bad, why} <- [{"thumbs", "should look like"}, {"thumbs/x.jpg", "needs {name}"},
+                         {"nope/{name}.jpg", "no bucket called nope"}, {"thumbs/../{key}", "not a valid key"}] do
+        html = save_copies(lv, "thumbs/{name}.jpg", bad)
+        assert html =~ "Viewer:" and html =~ why
+      end
+
+      assert Index.bucket_copy_patterns("upbucket") == %{thumb: "thumbs/{name}.jpg", preview: ""}
+    end
+
+    test "a copies bucket nobody can sign for falls back to the originals" do
+      previous = Application.get_env(:kafun, :auth_disabled?)
+      on_exit(fn -> Application.put_env(:kafun, :auth_disabled?, previous) end)
+      Application.put_env(:kafun, :auth_disabled?, false)
+      :ok = Index.create_access_key("VIEWER", "viewer-secret", "")
+      :ok = Index.upsert_grant("VIEWER", "upbucket", :read)
+      :ok = Index.set_bucket_copy_patterns("upbucket", "thumbs/{name}.jpg", "")
+
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket?view=grid")
+      assert hd(sources(html)) =~ "/upbucket/a.png"
+      :ok = Index.upsert_grant("VIEWER", "thumbs", :read)
+      {:ok, _, html} = live(build_conn(), "/buckets/upbucket?view=grid")
+      assert hd(sources(html)) =~ "/thumbs/a.jpg"
+    end
+  end
+
   describe "BucketLive row labels" do
     test "a folder with a non-ASCII name does not eat the start of its keys" do
       :ok = Index.put("upbucket", "écran/été/photo.png", 1, "e", nil, 0)

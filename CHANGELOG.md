@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The image grid can use thumbnails you already have.** If an application
+  stores smaller versions of a bucket's images, say where under *Smaller
+  copies* on the bucket page, for example `my-thumbnails/{name}.jpg`. The
+  grid loads those, and the viewer can load a mid-size preview the same way.
+  - Press O in the viewer for the original.
+  - An image with no smaller copy, or one older than the image itself,
+    shows the original as before.
+
 ## [0.14.0] — 2026-12-27
 
 ### Changed
