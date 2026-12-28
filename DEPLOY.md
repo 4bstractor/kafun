@@ -431,3 +431,6 @@ to `/opt/kafun`, drop `kafun.env` at `/etc/kafun/`, symlink the runit
 service into `/var/service/`. The `chpst -u` line in the run script
 becomes the user gate. Tighter, no Docker daemon, but redundant on a
 multi-service box like yomi.
+
+To let kafun make thumbnails, install libvips' command-line tools too: it
+runs `vipsthumbnail`. Without it that one setting is refused.
