@@ -478,6 +478,12 @@ defmodule Kafun.Index do
   @doc "Which of up to #{@get_any} keys exist, as listing rows."
   def get_any(bucket, keys) when length(keys) <= @get_any, do: read({:get_any, bucket, keys})
 
+  @doc """
+  Put old rows back, for `Kafun.Restore`, unless their key exists. `meta` and
+  `headers` are the stored JSON. Returns one boolean per row: true if it went in.
+  """
+  def restore_rows(bucket, rows), do: write({:restore_rows, bucket, rows})
+
   ## Server
 
   @impl true
@@ -655,6 +661,11 @@ defmodule Kafun.Index do
         SELECT size, etag, content_type, mtime, meta, headers,
                COALESCE((SELECT default_cache_control FROM buckets WHERE name = objects.bucket), '')
         FROM objects WHERE bucket = ? AND key = ?
+        """),
+      restore_row:
+        prep(conn, """
+        INSERT OR IGNORE INTO objects (bucket, key, size, etag, content_type, mtime, meta, headers)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """),
       delete: prep(conn, "DELETE FROM objects WHERE bucket = ? AND key = ?"),
       delete_unchanged:
@@ -1232,6 +1243,12 @@ defmodule Kafun.Index do
   def handle_call({:rekey, bucket, moves}, _from, state) do
     args = for {f, to} <- moves, do: [bucket, f.key, f.etag, f.size, f.mtime, to]
     {:reply, durably(state, :rekey, args), state}
+  end
+
+  def handle_call({:restore_rows, bucket, rows}, _from, state) do
+    if rows != [], do: ensure_bucket_inline(state, bucket)
+    args = for r <- rows, do: [bucket, r.key, r.size, r.etag, r.content_type, r.mtime, r.meta, r.headers]
+    {:reply, durably(state, :restore_row, args), state}
   end
 
   def handle_call({:delete_unchanged, bucket, files}, _from, state) do
