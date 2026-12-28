@@ -10,11 +10,12 @@ Kafun is an S3-compatible blob service for the homelab. **Elixir / OTP 27 / Band
 
 | File | Purpose |
 | --- | --- |
-| `lib/kafun/application.ex`   | Supervision tree: `Phoenix.PubSub` → `Index` → `GC` → S3 `Bandit` → admin `Endpoint`. Reads runtime config; gated on `:start_children?` so tests can suppress it. |
+| `lib/kafun/application.ex`   | Supervision tree: `Phoenix.PubSub` → `Index` → `GC` → `FolderJob` → `Copies.Maker` → S3 `Bandit` → admin `Endpoint`. Reads runtime config; gated on `:start_children?` so tests can suppress it. |
 | `lib/kafun/router.ex`        | Plug.Router for the S3 wire. Dispatches POST/PUT/GET/DELETE on object paths into multipart vs object-level handlers based on query params. |
 | `lib/kafun/storage.ex`       | Filesystem blob ops. Path scheme `<root>/<bucket>/<aa>/<bb>/<key>` (sha1-sharded); atomic temp+rename writes; Range parsing; multipart concat. |
 | `lib/kafun/index.ex`         | SQLite behind two GenServers, a writer and a read-only reader, with prepared statements. Tables: `objects`, `buckets`, `uploads`, `parts`. Listing scanner with prefix + delimiter + paginated continuation lives here. |
 | `lib/kafun/multipart.ex`     | Initiate / upload-part / complete / abort orchestration. Computes the `md5-of-md5s-N` ETag. |
+| `lib/kafun/copies.ex` + `copies/maker.ex` | Thumbnails and previews: where a bucket's smaller copies live, making missing ones on request, deleting them with their image. |
 | `lib/kafun/gc.ex`            | Janitor and its lock. Hourly: abandoned uploads and orphan part dirs. Daily: starts the sweep. Caches its last-run summary for the admin Status page. Emits `[:kafun, :gc, :run]` and `[:kafun, :gc, :sweep]`. |
 | `lib/kafun/gc/sweep.ex`      | The daily walk of the whole blob tree: files with no index row, leftover tmps, empty folders. Read its moduledoc before changing what it may delete. |
 | `lib/kafun/folder_job.ex`    | Whole-folder move and delete for the admin UI: plan, then run it in the background, one job at a time. Its moduledoc explains the ordering that makes it safe to crash at any point; read it before touching anything that renames or unlinks blobs. |
@@ -99,7 +100,7 @@ For prod deployment see `DEPLOY.md`. The release build is `MIX_ENV=prod mix rele
 - **The reader can't see a write that is still queued.** Before deleting or overwriting something because a row is missing, use `Index.get_after_writes/2` or `get_upload_after_writes/1`. GC, conditional PUT and the admin UI's upload and rename clash checks do; with a plain `get`, a stall could make GC delete a live blob.
 - `last_used_at` is written at most once a minute per key, because every authenticated request touches it.
 
-`test/index_stall_test.exs` covers these, except the two admin UI checks, by suspending the writer. If reads become the bottleneck, add more readers. Two indexes were added beyond the implicit PKs: `uploads(bucket, key, upload_id)` for ListMultipartUploads and `uploads(initiated_at)` for the GC abandoned-upload query. Idempotent `ALTER TABLE` migrations run in `Index.init/1` for legacy DBs: `parts.mtime`, `objects.meta`, `uploads.meta`, `buckets.public_read`, `access_keys.admin_ui`, `objects.headers`, `uploads.headers`, `buckets.default_cache_control`, `buckets.thumb_pattern`, `buckets.preview_pattern`. The ACL tables (`access_keys`, `bucket_grants`) are `CREATE TABLE IF NOT EXISTS` so they materialize on first boot without a separate migration step.
+`test/index_stall_test.exs` covers these, except the two admin UI checks, by suspending the writer. If reads become the bottleneck, add more readers. Two indexes were added beyond the implicit PKs: `uploads(bucket, key, upload_id)` for ListMultipartUploads and `uploads(initiated_at)` for the GC abandoned-upload query. Idempotent `ALTER TABLE` migrations run in `Index.init/1` for legacy DBs: `parts.mtime`, `objects.meta`, `uploads.meta`, `buckets.public_read`, `access_keys.admin_ui`, `objects.headers`, `uploads.headers`, `buckets.default_cache_control`, `buckets.thumb_pattern`, `buckets.preview_pattern`, `buckets.make_copies`. The ACL tables (`access_keys`, `bucket_grants`) are `CREATE TABLE IF NOT EXISTS` so they materialize on first boot without a separate migration step.
 
 **User metadata.** `x-amz-meta-*` headers on PUT, CopyObject, and InitiateMultipartUpload are collected into a `%{name => value}` map by `Router.collect_user_meta/1`, JSON-encoded via OTP 27's built-in `:json` module, and stored in `objects.meta` (or `uploads.meta` until Complete promotes it). On GET/HEAD, `Router.put_user_meta/2` walks the decoded map and emits each entry as `x-amz-meta-<name>: <value>`. CopyObject follows `x-amz-metadata-directive`: COPY (the default) carries source metadata to the destination; REPLACE takes the request's, and what the request omits is gone. Multipart uploads stash meta at Initiate, read it from the `uploads` row at Complete, and pass it to `Index.put`.
 
@@ -174,14 +175,21 @@ What keeps the sweep from deleting something live, each with a test in `test/gc_
 Edit-metadata writes directly via `Index.put/8`, bypassing HTTP since same-key meta-only update is just an index row update. Rename is `Storage.copy_blob` + `Index.put` + `Storage.delete` + `Index.delete`. Drag-and-drop upload uses Phoenix LV's `allow_upload` primitives + a `Storage.import_file/4` helper that does the same temp+rename + inline-MD5 dance as a wire PUT.
 
 **Image grid and viewer.** `?view=grid` on `BucketLive` renders the same rows as tiles, and the `Gallery` hook in the root layout runs the viewer entirely client-side (a `<dialog phx-update="ignore">`). Things that are easy to undo by accident:
-- Tiles and viewer load smaller copies where the bucket's patterns find them (next paragraph), otherwise full-size originals: kafun has no image library. The server renders `data-lazy`, never `src`; the hook sets `src` when a tile nears the screen, and the LiveSocket's `onBeforeElUpdated` keeps it across patches. Native `loading="lazy"` fetched nearly all 100.
+- Tiles and viewer load smaller copies where the bucket has them (next paragraph), otherwise full-size originals. The server renders `data-lazy`, never `src`; the hook sets `src` when a tile nears the screen, and the LiveSocket's `onBeforeElUpdated` keeps it across patches. Native `loading="lazy"` fetched nearly all 100.
 - Which files are images is decided by extension, because listings don't carry the content type.
 - `Signing.image_urls/3` signs as of the start of the hour, so URLs are the same on reload and the browser cache works. URLs are made in `load_page`, not in `render`.
 - After a patch, the hook's `updated()` runs *before* the address changes. Compare tiles, not `location`.
 
 LiveViewTest sees none of this. Check it in a browser, Chromium as well as Firefox.
 
-**Smaller copies** (`Kafun.Admin.Copies`, set per bucket in `BucketLive`, stored in `buckets.thumb_pattern` and `buckets.preview_pattern`). Some applications already store thumbnails: imouto keeps `imouto-thumbnails/<id>.jpg` and `imouto-previews/<id>/1600.jpg` beside `imouto-images/<id>.png`. A pattern such as `imouto-thumbnails/{name}.jpg` tells the grid (thumb) or viewer (preview) where to look. kafun only reads them. A copy with an older mtime than its image is ignored, because people pick what to delete from this page and a stale thumbnail would show the wrong picture. Each lookup is one index read per image on the page, in grid mode only.
+**Smaller copies** (`Kafun.Copies`, set per bucket in `BucketLive`: `buckets.thumb_pattern`, `preview_pattern`, `make_copies`). A pattern such as `imouto-thumbnails/{name}.jpg` says where the smaller copy of an image lives. The grid (thumb), viewer and object page (preview) load copies instead of originals. With `make_copies` on, a GET or HEAD for a missing or outdated copy makes it first, and deleting an image by any route deletes its copies. So an application can read `imouto-thumbnails/<id>.jpg` without ever writing it. Rules to keep, each with a test in `test/copies_test.exs`:
+- **This is the one place kafun writes and deletes objects nobody asked it to.** `check_making/3` refuses unless the copies' bucket is a different one holding only copies of this bucket, isn't itself a source, and wouldn't make private images public (checked again at request time). An object that isn't a JPEG or marked as ours is never overwritten or deleted.
+- A copy we made carries `x-amz-meta-kafun-source: <image etag>` and is current while that matches. One an application made is current if no older than its image. An outdated copy that can't be remade is a 404, not the wrong picture.
+- A copy that could belong to two images (`a.png` and `a.jpg` under `{name}`) is not made, and not deleted until both are gone.
+- **Any new way of deleting or renaming an object must call `Copies.cleanup/2`.**
+- LIST only shows copies that exist. Anything that lists a copies bucket to see what is missing will find gaps that a GET would fill.
+
+`Kafun.Copies.Maker` runs `vipsthumbnail` (Alpine `vips-tools`) as a separate process, four at once, with time and memory limits, on a hard link of the blob in `<root>/.renders/`. A program, not a NIF, so that a hostile image can't take the server down. Sizes and qualities are imouto's; previews came out pixel-identical to its Pillow ones (tame #101), which its perceptual hashes rely on, so don't change them casually. Tests use a stand-in program; try the real one in the Docker image.
 
 **Admin UI auth model.** A login form at `/login` and a signed session cookie. HTTP Basic is gone: browsers keep no durable handle on it, so there was no sign-out, no "stay signed in", and operators ended up storing the credential in a text file to paste from — which defeats the point of having one.
 
@@ -264,7 +272,7 @@ Everything below is forward-looking. Near-term follow-ups are tracked as tame ta
 **Admin UI polish (parked; historical cards #50–52):**
 - Visual: loading states, sidebar nav, mobile collapse, empty-state illustrations.
 - Functional gaps: none on the list. (Batched drag-and-drop upload + skip reporting: done in v0.4.x. Bucket-browser pagination: done in v0.7.1. Bulk select + delete: done in v0.8.0. Key search: done in v0.9.0. Sortable columns: done in v0.11.0. Folder rename, move and delete: done in v0.12.0.)
-- Image-aware: side-by-side compare, EXIF in object detail, thumbnails made by kafun for buckets whose application doesn't. (Grid view and full-screen viewer: done in v0.13.0.)
+- Image-aware: EXIF in object detail. (Grid view and full-screen viewer: done in v0.13.0.)
 
 **Smaller follow-ups:**
 - LiveView test coverage — scaffolding seeded in `test/admin_live_test.exs` (endpoint with `server: false`, per-test Index + root, `lazy_html` test dep). BucketLive (uploads, grant form, pagination), ObjectLive's header handling, login and UsersLive are covered; KeysLive, UploadsLive, StatusLive and the rest of ObjectLive are still to be written on that pattern. Browser-level upload testing: `priv/dev/upload_repro.js` (playwright-firefox).

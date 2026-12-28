@@ -110,6 +110,26 @@ defmodule Kafun.Admin.Signing do
   end
 
   @doc """
+  Links to the smaller copies of `entries` (index rows of one bucket), by the
+  image's own key: `Kafun.Copies.find/3`, signed like `image_urls/3`. None for
+  copies in a bucket no key can sign for, so the originals show.
+  """
+  @spec copy_urls(Kafun.Copies.patterns(), :thumb | :preview, [map()], keyword()) :: %{String.t() => String.t()}
+  def copy_urls(patterns, kind, entries, opts \\ []) do
+    copies = Kafun.Copies.find(patterns, kind, entries)
+
+    copies
+    |> Enum.group_by(fn {_, {bucket, _}} -> bucket end, fn {_, {_, copy}} -> copy end)
+    |> Enum.flat_map(fn {bucket, keys} ->
+      case image_urls(bucket, keys, opts) do
+        {:ok, urls} -> for {key, {_, copy}} <- copies, do: {key, urls[copy]}
+        {:error, :no_signing_key} -> []
+      end
+    end)
+    |> Map.new()
+  end
+
+  @doc """
   Same as `object_url/3` but returns the bare URL on failure instead of an
   error, for the `<img src>` case where there is nothing useful to render
   in place of an address. The image simply fails to load, which the object

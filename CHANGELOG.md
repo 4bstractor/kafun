@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **kafun can make thumbnails and previews itself.** Under *Smaller copies*
+  on the bucket page, tick *Make the ones that are missing*. The first
+  request for a copy, in the browser or over S3, makes it and keeps it, so
+  an application can simply read `my-thumbnails/<name>.jpg`.
+  - Thumbnails are 240 px squares; previews are at most 1600 px and never
+    enlarged. PNG, JPEG, GIF and WebP images are supported.
+  - A replaced image gets new copies, and deleting an image deletes them.
+  - Copies need a bucket of their own, and kafun checks that it holds
+    nothing else before it starts.
+- An image's own page shows its preview, with a link to the original.
+
+### Changed
+
+- The Docker image includes `vipsthumbnail` (about 45 MB). Outside Docker,
+  install libvips' command-line tools to use this feature; everything else
+  works without them.
+
 ## [0.15.0] — 2026-12-27
 
 ### Added
