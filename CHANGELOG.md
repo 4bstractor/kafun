@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any other copy of the data directory) while kafun keeps running. It shows
   what it would do first, only restores what is missing, and checks each
   file against its checksum. See DEPLOY.md, section 4.
+- **Share links can save a file under a name you choose** instead of
+  opening it. Over S3, signed GET and HEAD requests honour
+  `response-content-disposition`, `response-content-type` and the other
+  `response-*` overrides, as S3 does.
+- **Image details on an image's page:** dimensions, camera and exposure,
+  whether a GPS position is stored in it, and which texts are embedded
+  (ComfyUI's prompt and workflow, for example).
 
 ## [0.16.0] — 2026-12-28
 

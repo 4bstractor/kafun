@@ -623,15 +623,35 @@ defmodule Kafun.Router do
         error(conn, 503, "SlowDown", "too many smaller copies are being made; try again")
 
       {:ok, meta} ->
-        case eval_get_preconditions(conn, meta) do
-          :not_modified ->
-            send_not_modified(conn, meta)
+        with_overrides(conn, meta, fn meta ->
+          case eval_get_preconditions(conn, meta) do
+            :not_modified ->
+              send_not_modified(conn, meta)
 
-          {:precondition, header} ->
-            error(conn, 412, "PreconditionFailed", "#{header} precondition failed")
+            {:precondition, header} ->
+              error(conn, 412, "PreconditionFailed", "#{header} precondition failed")
 
-          :ok ->
-            serve_object(conn, bucket, key, meta, started)
+            :ok ->
+              serve_object(conn, bucket, key, meta, started)
+          end
+        end)
+    end
+  end
+
+  # `?response-content-disposition=...` and friends. Only for whoever signed the
+  # request: otherwise anyone could make a public object answer as HTML.
+  defp with_overrides(conn, meta, fun) do
+    cond do
+      not ObjectHeaders.override?(conn.query_params) ->
+        fun.(meta)
+
+      not Auth.signed?(conn) ->
+        error(conn, 400, "InvalidRequest", "response headers can only be overridden in a signed request")
+
+      true ->
+        case ObjectHeaders.override(meta, conn.query_params) do
+          {:ok, meta} -> fun.(meta)
+          {:error, name} -> error(conn, 400, "InvalidArgument", "#{name} is not a usable header value")
         end
     end
   end
@@ -680,18 +700,20 @@ defmodule Kafun.Router do
         error(conn, 503, "SlowDown", "too many smaller copies are being made; try again")
 
       {:ok, meta} ->
-        case eval_get_preconditions(conn, meta) do
-          :not_modified ->
-            send_not_modified(conn, meta)
+        with_overrides(conn, meta, fn meta ->
+          case eval_get_preconditions(conn, meta) do
+            :not_modified ->
+              send_not_modified(conn, meta)
 
-          {:precondition, header} ->
-            error(conn, 412, "PreconditionFailed", "#{header} precondition failed")
+            {:precondition, header} ->
+              error(conn, 412, "PreconditionFailed", "#{header} precondition failed")
 
-          :ok ->
-            conn
-            |> put_meta_headers(meta)
-            |> send_resp(200, "")
-        end
+            :ok ->
+              conn
+              |> put_meta_headers(meta)
+              |> send_resp(200, "")
+          end
+        end)
     end
   end
 

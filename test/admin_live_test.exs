@@ -1113,4 +1113,69 @@ defmodule KafunAdminLiveTest do
       if Kafun.GC.status().sweeping?, do: (Process.sleep(5); wait_for_sweep()), else: :ok
     end
   end
+
+  describe "ObjectLive share links and image details" do
+    setup do
+      previous = Application.get_env(:kafun, :auth_disabled?)
+      Application.put_env(:kafun, :auth_disabled?, false)
+
+      on_exit(fn ->
+        Application.put_env(:kafun, :auth_disabled?, previous)
+        Application.delete_env(:kafun, :image_inspector)
+      end)
+
+      :ok = Index.put("upbucket", "d/cat.png", 10, "e", "image/png", 0)
+    end
+
+    defp shared(lv), do: lv |> element("#share-link-input") |> render() |> LazyHTML.from_fragment() |> LazyHTML.attribute("value") |> hd()
+
+    test "a link can save the file under a chosen name" do
+      :ok = Index.create_access_key("SIGNER", "signer-secret", "")
+      :ok = Index.upsert_grant("SIGNER", "upbucket", :read)
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket/d/cat.png")
+      lv |> element("button", "Share link") |> render_click()
+      lv |> element("button", "24 hours") |> render_click()
+      refute shared(lv) =~ "response-content-disposition"
+
+      lv |> form("#share-download", %{download: "on", name: " my cat.png "}) |> render_change()
+      query = shared(lv) |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+      assert query["response-content-disposition"] =~ ~s(attachment; filename="my cat.png")
+      assert query["X-Amz-Expires"] == "86400"
+
+      # An emptied box means the file's own name; unticked, a plain link again.
+      lv |> form("#share-download", %{download: "on", name: ""}) |> render_change()
+      assert shared(lv) =~ "cat.png%22"
+      # What a browser sends for an unticked box: nothing.
+      render_change(lv, "share_download", %{"name" => "x"})
+      refute shared(lv) =~ "response-content-disposition"
+    end
+
+    test "an unsigned link does not offer it" do
+      :ok = Index.set_bucket_public_read("upbucket", true)
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket/d/cat.png")
+      lv |> element("button", "Share link") |> render_click()
+      lv |> element("button", "1 hour") |> render_click()
+      refute has_element?(lv, "#share-download")
+    end
+
+    test "image details appear once read, and the page works without them" do
+      root = Application.fetch_env!(:kafun, :root)
+      path = Kafun.Storage.blob_path(root, "upbucket", "d/cat.png")
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, <<0x89, "PNG\r\n", 0x1A, "\n", 0::64>>)
+      fake = Path.join(root, "inspect")
+      File.write!(fake, "#!/bin/sh\necho 'width: 640'; echo 'height: 480'; echo 'png-comment-0-<b>x: y'\n")
+      File.chmod!(fake, 0o755)
+      Application.put_env(:kafun, :image_inspector, fake)
+
+      {:ok, lv, html} = live(build_conn(), "/buckets/upbucket/d/cat.png")
+      refute html =~ "image-info"
+      html = render_async(lv, 2000)
+      assert html =~ "640 × 480" and html =~ "&lt;b&gt;x"
+
+      Application.put_env(:kafun, :image_inspector, "no-such-program")
+      {:ok, lv, _} = live(build_conn(), "/buckets/upbucket/d/cat.png")
+      refute render_async(lv, 2000) =~ "image-info"
+    end
+  end
 end

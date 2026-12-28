@@ -62,6 +62,38 @@ defmodule Kafun.ObjectHeaders do
   end
 
   @doc """
+  Apply `response-content-type`, `response-content-disposition` and the like
+  from a GET or HEAD's query to an `Index.get/2` result, as S3 does: how one
+  link can offer a file under another name. Empty ones are ignored.
+  """
+  @spec override(map(), %{optional(String.t()) => String.t()}) :: {:ok, map()} | {:error, String.t()}
+  def override(meta, query) do
+    asked =
+      for name <- ["content-type" | @names], value = query["response-" <> name], is_binary(value) and value != "",
+          do: {name, value}
+
+    case Enum.find(asked, fn {_, v} -> byte_size(v) > 1024 or not String.valid?(v) or v =~ ~r/[\x00-\x1f\x7f]/ end) do
+      nil ->
+        {type, headers} = asked |> Map.new() |> Map.pop("content-type", meta.content_type)
+        {:ok, %{meta | content_type: type, headers: Map.merge(Map.get(meta, :headers, %{}), headers)}}
+
+      {name, _} ->
+        {:error, "response-" <> name}
+    end
+  end
+
+  @doc "Whether a query asks for any of these overrides."
+  def override?(query), do: Enum.any?(["content-type" | @names], &is_map_key(query, "response-" <> &1))
+
+  @doc "A `Content-Disposition` that saves the file as `name`, whatever is in it."
+  @spec attachment(String.t()) :: String.t()
+  def attachment(name) do
+    plain = String.replace(name, ~r/[^ !#$&+.0-9A-Z^_a-z~()\[\]{}=,@-]/u, "_")
+    encoded = URI.encode(name, &URI.char_unreserved?/1)
+    ~s(attachment; filename="#{plain}"; filename*=UTF-8''#{encoded})
+  end
+
+  @doc """
   Whether `value` is a comma-separated list of directives (RFC 9111 §5.2).
   Syntax only: it catches `max-age: 60` or a stray newline, not a misspelt
   directive, since unknown ones are allowed.
