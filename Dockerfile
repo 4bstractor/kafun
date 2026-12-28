@@ -55,6 +55,8 @@ RUN apk add --no-cache \
 WORKDIR /app
 
 COPY --from=builder /app/_build/prod/rel/kafun ./
+# Runs on the host, not in here: see DEPLOY.md.
+COPY rel/kafun-restore ./host/kafun-restore
 
 ENV LANG=C.UTF-8
 

@@ -1,0 +1,87 @@
+#!/bin/bash
+# Bring back objects deleted from kafun, from a ZFS snapshot or any other copy
+# of its data directory. Runs on the Docker host. Shows what it would do unless
+# given --yes. Only restores what is missing; never overwrites.
+set -euo pipefail
+
+DATA=${KAFUN_DATA:-/sanzu/objects}        # the data directory on this host
+CONTAINER=${KAFUN_CONTAINER:-kafun}
+RPC=${KAFUN_RPC:-docker exec $CONTAINER /app/bin/kafun rpc}
+
+usage() {
+  cat <<EOF
+Usage: kafun-restore list
+       kafun-restore [options] BUCKET [FOLDER/ or FILE]
+
+  list              show the snapshots to choose from
+  --at TIME         use the newest snapshot from before TIME (your time zone),
+                    such as "2026-12-28 09:00" or "2 hours ago"
+  --from DIR        use this copy of the data directory instead
+  --into FOLDER/    put everything under FOLDER/, to get old versions of files
+                    that still exist
+  --yes             do it. Without this it only shows what it would do
+
+With neither --at nor --from: the newest snapshot.
+A name without a trailing / also matches longer names that start with it.
+EOF
+}
+
+die() { echo "kafun-restore: $*" >&2; exit 1; }
+snapshots() { # creation time, name; oldest first
+  local dataset; dataset=$(zfs list -H -o name "$DATA") || die "$DATA is not a ZFS dataset; use --from"
+  zfs list -Hp -t snapshot -d 1 -o creation,name -s creation "$dataset" | sed 's/\t[^@]*@/\t/'
+}
+
+from= at= into= yes=
+args=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit ;;
+    --at|--from|--into) [ $# -ge 2 ] || die "$1 needs a value"; printf -v "${1#--}" %s "$2"; shift 2 ;;
+    --yes) yes=1; shift ;;
+    --) shift; args+=("$@"); break ;;
+    -*) die "unknown option $1 (see --help)" ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+
+[ ${#args[@]} -ge 1 ] || { usage; exit 1; }
+if [ "${args[0]}" = list ] && [ ${#args[@]} = 1 ]; then
+  snapshots | while IFS=$'\t' read -r time name; do echo "$(date -d "@$time" '+%Y-%m-%d %H:%M %Z')  $name"; done
+  exit
+fi
+[ ${#args[@]} -le 2 ] || die "too many arguments; quote names with spaces"
+bucket=${args[0]} prefix=${args[1]:-}
+[ -z "$into" ] || [ "${into: -1}" = / ] || die "--into needs a folder, ending in /"
+[ -z "$at" ] || [ -z "$from" ] || die "use --at or --from, not both"
+case "$bucket$prefix$into" in *$'\n'*) die "names can't contain line breaks" ;; esac
+
+if [ -z "$from" ]; then
+  before=$(date -d "${at:-now}" +%s) || die "can't read the time '$at'"
+  name=$(snapshots | awk -F'\t' -v t="$before" '$1 <= t { n = $2 } END { print n }')
+  [ -n "$name" ] || die "there is no snapshot from before $at"
+  from=$DATA/.zfs/snapshot/$name
+  echo "Using $name"
+fi
+[ -r "$from/index.db" ] || die "there is no index.db in $from"
+
+umask 022
+id=$(date +%Y%m%d-%H%M%S)-$$
+stage=$DATA/.restore/$id
+mkdir -p "$stage/blobs"
+chmod 700 "$stage" # it holds a copy of the index, access keys included
+trap 'rm -rf -- "$stage"; rmdir -- "$DATA/.restore" 2>/dev/null || true' EXIT
+cp -- "$from/index.db" "$stage/"
+[ ! -e "$from/index.db-wal" ] || cp -- "$from/index.db-wal" "$stage/"
+printf '%s\n%s\n%s\n' "$bucket" "$prefix" "$into" > "$stage/request"
+
+# rpc can exit 0 on failure, so go by the files it writes.
+$RPC "Kafun.Restore.plan(\"$id\"); :ok"
+[ -e "$stage/files" ] || die "kafun could not compare that copy; nothing was changed"
+[ -s "$stage/files" ] || { echo "Nothing to restore from here. An older snapshot may have more: kafun-restore list"; exit; }
+[ -n "$yes" ] || { echo; echo "Nothing changed. Run it again with --yes to restore."; exit; }
+
+echo; echo "Copying from the snapshot..."
+# Files missing from the copy are reported by the next step.
+tar -C "$from" --verbatim-files-from -T "$stage/files" --ignore-failed-read -cf - 2>/dev/null | tar -C "$stage/blobs" --no-same-owner -xf - || true
+$RPC "Kafun.Restore.apply(\"$id\"); :ok"

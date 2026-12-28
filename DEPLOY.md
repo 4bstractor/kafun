@@ -289,6 +289,27 @@ back.
 
 [sanoid]: https://github.com/jimsalterjrs/sanoid
 
+#### Bringing back deleted files
+
+`kafun-restore` puts deleted objects back from a snapshot, details and all,
+while kafun keeps running. It ships in the image but runs on the host, since a
+container can't read ZFS snapshots:
+
+```sh
+docker exec kafun cat /app/host/kafun-restore > /srv/kafun/kafun-restore
+chmod +x /srv/kafun/kafun-restore
+
+kafun-restore list                                   # what there is to choose from
+kafun-restore --at "2 hours ago" photos 2026/        # show what would come back
+kafun-restore --at "2 hours ago" --yes photos 2026/  # do it
+```
+
+It only restores what is missing. Files that exist now are never overwritten;
+to get an old version of one, add `--into old/`. Every file is checked against
+its recorded size and checksum first. `--from DIR` reads any other copy of the
+data directory instead of a snapshot. Set `KAFUN_DATA` if yours isn't
+`/sanzu/objects`, and `KAFUN_CONTAINER` if it isn't `kafun`.
+
 ### If not (ext4 / xfs): index snapshot, then blob rsync
 
 Without atomic snapshots, take the two stores in this order — index

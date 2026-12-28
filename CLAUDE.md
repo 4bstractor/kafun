@@ -16,6 +16,7 @@ Kafun is an S3-compatible blob service for the homelab. **Elixir / OTP 27 / Band
 | `lib/kafun/index.ex`         | SQLite behind two GenServers, a writer and a read-only reader, with prepared statements. Tables: `objects`, `buckets`, `uploads`, `parts`. Listing scanner with prefix + delimiter + paginated continuation lives here. |
 | `lib/kafun/multipart.ex`     | Initiate / upload-part / complete / abort orchestration. Computes the `md5-of-md5s-N` ETag. |
 | `lib/kafun/copies.ex` + `copies/maker.ex` | Thumbnails and previews: where a bucket's smaller copies live, making missing ones on request, deleting them with their image. |
+| `lib/kafun/restore.ex` + `rel/kafun-restore` | Bring back deleted objects from a ZFS snapshot. The script runs on the host, copies what is needed into `<root>/.restore/`, and has kafun compare and put back; the moduledoc explains the split. Never overwrites. Run the script itself in a container when changing it: ExUnit covers only the Elixir half. |
 | `lib/kafun/gc.ex`            | Janitor and its lock. Hourly: abandoned uploads and orphan part dirs. Daily: starts the sweep. Caches its last-run summary for the admin Status page. Emits `[:kafun, :gc, :run]` and `[:kafun, :gc, :sweep]`. |
 | `lib/kafun/gc/sweep.ex`      | The daily walk of the whole blob tree: files with no index row, leftover tmps, empty folders. Read its moduledoc before changing what it may delete. |
 | `lib/kafun/folder_job.ex`    | Whole-folder move and delete for the admin UI: plan, then run it in the background, one job at a time. Its moduledoc explains the ordering that makes it safe to crash at any point; read it before touching anything that renames or unlinks blobs. |
@@ -266,7 +267,7 @@ Status as of v0.16.0 (2026-12-28): the original roadmap is done and live on yomi
 Everything below is forward-looking. Near-term follow-ups are tracked as tame tasks (`project:kafun`); the latest session closeout is linked from that tag's description.
 
 **Near-term (tame tasks):**
-- Backup deployment on yomi: prep a sibling ZFS pool as replication target, deploy sanoid (+ syncoid send/recv) per DEPLOY.md §4. Docs are ahead of the deployment.
+- A second copy of yomi's data on another machine (Colin has a plan). Snapshots run since 2026-12-28 (sanoid, managed by Ansible) and `kafun-restore` uses them, but they share the pool with the data.
 
 **Tier-2 S3 wire polish (parked):** listed under "What's left for S3 parity" above, plus the migrator's single-shot PUT cap (4 GiB). Revisit if a client surprises us. (Historical card #46.)
 

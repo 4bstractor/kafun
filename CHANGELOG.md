@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`kafun-restore`, to bring back deleted files from a ZFS snapshot** (or
+  any other copy of the data directory) while kafun keeps running. It shows
+  what it would do first, only restores what is missing, and checks each
+  file against its checksum. See DEPLOY.md, section 4.
+
 ## [0.16.0] — 2026-12-28
 
 ### Added
