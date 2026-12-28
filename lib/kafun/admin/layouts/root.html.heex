@@ -125,6 +125,8 @@
       .btn.active { background: #1f3a5b; border-color: #58a6ff; color: #e6edf3; }
       .grid-sort { display: flex; gap: 1rem; padding: 0.25rem 0.75rem 0.75rem; color: #8b949e; font-size: 0.9rem; }
       .grid-sort a { color: #8b949e; } .grid-sort a.active { color: #e6edf3; }
+      /* .btn sets display, which would otherwise win over the attribute. */
+      .btn[hidden] { display: none; }
       .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 0.75rem; }
       .tile { position: relative; display: flex; flex-direction: column; min-width: 0; padding: 0.4rem;
               border: 1px solid #30363d; border-radius: 8px; background: #161b22; font-size: 0.85rem; }
@@ -253,10 +255,10 @@
             this.box = document.getElementById("lightbox")
             const $ = c => this.box.querySelector(c)
             Object.assign(this, {img: $("img"), error: $(".lb-error"), name: $(".lb-name"), info: $(".lb-info"),
-              prev: $(".lb-prev"), next: $(".lb-next"), tick: $(".lb-select"), details: $(".lb-details")})
+              full: $(".lb-full"), prev: $(".lb-prev"), next: $(".lb-next"), tick: $(".lb-select"), details: $(".lb-details")})
 
-            // These are full-size originals, a megabyte or more each, so load a
-            // tile only when it is nearly on screen. The browsers' own
+            // Often full-size originals, a megabyte or more each, so load a tile
+            // only when it is nearly on screen. The browsers' own
             // loading="lazy" fetches most of a page at once.
             this.near = new IntersectionObserver(seen => {
               for (const {isIntersecting, target} of seen) if (isIntersecting) {
@@ -275,12 +277,14 @@
             on(this.prev, "click", () => this.step(-1))
             on(this.next, "click", () => this.step(1))
             on(this.tick, "click", () => this.toggle())
+            on(this.full, "click", () => this.original())
             on($(".lb-close"), "click", () => this.box.close())
             on($(".lb-stage"), "click", e => { if (e.target !== this.img) this.box.close() })
             on(this.box, "keydown", e => {
               if (e.ctrlKey || e.metaKey || e.altKey) return
               const act = {ArrowLeft: () => this.step(-1), ArrowRight: () => this.step(1),
-                           s: () => this.toggle(), S: () => this.toggle()}[e.key]
+                           s: () => this.toggle(), S: () => this.toggle(),
+                           o: () => this.original(), O: () => this.original()}[e.key]
               if (act) { e.preventDefault(); act() }
             })
             on(this.box, "close", () => {
@@ -291,7 +295,8 @@
             })
             on(this.img, "load", () => {
               this.img.classList.remove("loading")
-              this.describe(`${this.img.naturalWidth} × ${this.img.naturalHeight}`)
+              const size = `${this.img.naturalWidth} × ${this.img.naturalHeight}`
+              this.describe(this.full.hidden ? size : `smaller copy, ${size}`)
             })
             on(this.img, "error", () => { this.img.hidden = true; this.error.hidden = false })
           },
@@ -321,6 +326,7 @@
             this.error.hidden = true
             this.img.classList.add("loading")
             this.img.src = tile.dataset.src
+            this.full.hidden = !tile.dataset.full
             this.img.alt = this.name.textContent = tile.dataset.name
             this.details.href = tile.dataset.href
             this.where = `${i + 1} of ${tiles.length} on this page · ${tile.dataset.size}`
@@ -328,6 +334,18 @@
             this.marks()
             if (!this.box.open) this.box.showModal()
             for (const near of [tiles[i + 1], tiles[i - 1]]) if (near) new Image().src = near.dataset.src
+          },
+          original() {
+            const tile = this.tile()
+            if (this.full.hidden || !tile) return
+            this.full.hidden = true
+            this.img.hidden = false
+            this.error.hidden = true
+            this.img.classList.add("loading")
+            this.img.src = tile.dataset.full
+            this.describe()
+            // The button that had the focus is gone; keep the keys working.
+            this.tick.focus()
           },
           describe(size) { this.info.textContent = size ? `${this.where} · ${size}` : this.where },
           marks() {

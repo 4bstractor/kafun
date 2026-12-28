@@ -9,7 +9,7 @@ defmodule Kafun.Admin.BucketLive do
     statics: ~w(assets favicon.ico favicon.png)
 
   alias Kafun.{FolderJob, Index, S3XML, Storage}
-  alias Kafun.Admin.Signing
+  alias Kafun.Admin.{Copies, Signing}
 
   @page_size 100
 
@@ -355,6 +355,25 @@ defmodule Kafun.Admin.BucketLive do
     {:noreply, assign(socket, notice: notice, cache_control_field: value)}
   end
 
+  def handle_event("set_copies", %{"thumb" => thumb, "preview" => preview}, socket) do
+    fields = %{thumb: String.trim(thumb), preview: String.trim(preview)}
+    bucket = socket.assigns.bucket
+
+    bad =
+      Enum.find_value([thumb: "Grid", preview: "Viewer"], fn {field, label} ->
+        with {:error, why} <- Copies.validate(fields[field]), do: "#{label}: #{why}. Nothing changed.", else: (_ -> nil)
+      end)
+
+    socket = assign(socket, copies_form: fields)
+
+    if bad do
+      {:noreply, assign(socket, notice: {:error, bad})}
+    else
+      :ok = Index.set_bucket_copy_patterns(bucket, fields.thumb, fields.preview)
+      {:noreply, socket |> load_images() |> assign(notice: {:info, copies_saved(fields, socket.assigns.entries)})}
+    end
+  end
+
   def handle_event("add_grant", %{"access_key_id" => key_id, "permission" => perm}, socket) do
     cond do
       key_id == "" ->
@@ -630,6 +649,7 @@ defmodule Kafun.Admin.BucketLive do
     assign(socket,
       public_read: Index.bucket_public_read?(bucket),
       cache_control_field: Index.bucket_default_cache_control(bucket),
+      copies_form: Index.bucket_copy_patterns(bucket),
       grants: Index.list_bucket_grants(bucket),
       available_keys:
         Index.list_access_keys() |> Enum.filter(&(&1.status == :active))
@@ -705,15 +725,58 @@ defmodule Kafun.Admin.BucketLive do
   # Made once per page load, not per render: ticking a box must not hand the
   # browser a page of new URLs.
   defp load_images(%{assigns: %{mode: "grid"} = assigns} = socket) do
-    keys = for e <- assigns.entries, image?(e.key), do: e.key
+    images = Enum.filter(assigns.entries, &image?(&1.key))
+    sign = &Signing.image_urls(&1, &2, identity: assigns[:current_identity])
 
-    case Signing.image_urls(assigns.bucket, keys, identity: assigns[:current_identity]) do
-      {:ok, urls} -> assign(socket, images: urls, images_error: false)
-      {:error, :no_signing_key} -> assign(socket, images: %{}, images_error: keys != [])
+    case sign.(assigns.bucket, Enum.map(images, & &1.key)) do
+      {:ok, full} ->
+        %{thumb: thumb, preview: preview} = Index.bucket_copy_patterns(assigns.bucket)
+        thumbs = copy_urls(thumb, images, sign)
+        previews = copy_urls(preview, images, sign)
+
+        urls =
+          Map.new(full, fn {key, url} ->
+            {key, %{full: url, thumb: thumbs[key] || url, view: previews[key] || url}}
+          end)
+
+        assign(socket, images: urls, images_error: false)
+
+      {:error, :no_signing_key} ->
+        assign(socket, images: %{}, images_error: images != [])
     end
   end
 
   defp load_images(socket), do: assign(socket, images: %{}, images_error: false)
+
+  # A pattern with a typo still saves fine, so say how it did on this page.
+  defp copies_saved(%{thumb: "", preview: ""}, _), do: "Smaller copies are off; originals are shown"
+
+  defp copies_saved(fields, entries) do
+    images = Enum.filter(entries, &image?(&1.key))
+
+    found =
+      for {field, label} <- [thumb: "grid", preview: "viewer"], fields[field] != "" do
+        "#{map_size(Copies.find(fields[field], images))} of #{length(images)} for the #{label}"
+      end
+
+    "Saved. Smaller copies found for the images on this page: #{Enum.join(found, ", ")}"
+  end
+
+  # Signed links to the smaller copies that exist, by the image's own key. If
+  # their bucket can't be signed for, there are none and the originals show.
+  defp copy_urls(pattern, images, sign) do
+    copies = Copies.find(pattern, images)
+
+    copies
+    |> Enum.group_by(fn {_, {bucket, _}} -> bucket end, fn {_, {_, copy}} -> copy end)
+    |> Enum.flat_map(fn {bucket, keys} ->
+      case sign.(bucket, keys) do
+        {:ok, urls} -> for {key, {_, copy}} <- copies, do: {key, urls[copy]}
+        {:error, :no_signing_key} -> []
+      end
+    end)
+    |> Map.new()
+  end
 
   defp image?(key), do: String.downcase(Path.extname(key)) in @image_exts
 
@@ -1104,12 +1167,12 @@ defmodule Kafun.Admin.BucketLive do
             <div :if={not folder?(e)} class={["tile", MapSet.member?(@selected, e.key) && "tile-selected"]}>
               <input type="checkbox" id={select_id(e.key)} name="keys[]" value={e.key}
                      checked={MapSet.member?(@selected, e.key)} aria-label={"Select #{e.key}"} />
-              <%= if src = @images[e.key] do %>
+              <%= if image = @images[e.key] do %>
                 <button type="button" class="thumb" id={"view-" <> select_id(e.key)} data-lightbox
-                        data-src={src} data-name={relative_label(e.key, @prefix)}
+                        data-src={image.view} data-full={image.view != image.full && image.full} data-name={relative_label(e.key, @prefix)}
                         data-size={humanize_bytes(e.size)} data-href={~p"/buckets/#{@bucket}/#{e.key}"}
                         aria-label={"View #{e.key}"}>
-                  <img data-lazy={src} alt="" decoding="async" />
+                  <img data-lazy={image.thumb} alt="" decoding="async" />
                 </button>
               <% else %>
                 <.link class="thumb thumb-icon" navigate={~p"/buckets/#{@bucket}/#{e.key}"}>{file_icon(e.key)}</.link>
@@ -1174,6 +1237,7 @@ defmodule Kafun.Admin.BucketLive do
           <span class="lb-name"></span>
           <span class="lb-info"></span>
           <button type="button" class="btn lb-select" aria-pressed="false">Select (S)</button>
+          <button type="button" class="btn lb-full" hidden>Original (O)</button>
           <a class="btn lb-details">Details</a>
           <button type="button" class="btn lb-close">Close (Esc)</button>
         </div>
@@ -1217,6 +1281,30 @@ defmodule Kafun.Admin.BucketLive do
         ones already stored. Browsers keep their copy until it runs out, so if this bucket replaces
         objects under the same name, keep it short: shortening it later doesn't reach copies
         already cached.
+      </p>
+    </div>
+
+    <h2>Smaller copies</h2>
+
+    <div class="perms-block">
+      <form id="copies-form" phx-submit="set_copies">
+        <div class="row">
+          <label for="copies-thumb" style="min-width: 4rem;">Grid</label>
+          <input type="text" id="copies-thumb" name="thumb" value={@copies_form.thumb} autocomplete="off"
+                 maxlength="1024" style="max-width: 420px;" placeholder="my-thumbnails/{name}.jpg" />
+        </div>
+        <div class="row" style="margin-top: 0.5rem;">
+          <label for="copies-preview" style="min-width: 4rem;">Viewer</label>
+          <input type="text" id="copies-preview" name="preview" value={@copies_form.preview} autocomplete="off"
+                 maxlength="1024" style="max-width: 420px;" placeholder="my-previews/{name}/1600.jpg" />
+          <button type="submit" class="btn btn-primary">Save</button>
+        </div>
+      </form>
+      <p style="color: #8b949e; font-size: 0.85rem; margin-bottom: 0;">
+        If an application already stores smaller versions of these images, say where, bucket first, and the
+        grid and viewer load those. <code>{"{name}"}</code> is the image's key without its extension,
+        <code>{"{key}"}</code> the whole key. An image with no copy, or one older than itself, shows the original.
+        Deleting an image here does not delete its copies.
       </p>
     </div>
 
